@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=WeChat
+Exec=/usr/local/bin/wechat-launch
+Icon=wechat
+OnlyShowIn=XFCE;
+X-GNOME-Autostart-enabled=true

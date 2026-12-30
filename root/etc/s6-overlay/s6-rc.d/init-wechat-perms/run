@@ -1,0 +1,24 @@
+#!/usr/bin/with-contenv bash
+
+# Repair ownership on bind-mounted WeChat directories only when root-owned
+# or not writable by the remapped abc user (PUID:PGID).
+TARGET_DIRS=(
+  "/config/.xwechat"
+  "/config/xwechat_files"
+  "/config/文档"
+  "/config/文档/xwechat_files"
+  "/config/下载"
+  "/config/Downloads"
+  "/wechat_data"
+  "/wechat_files"
+)
+
+for dir in "${TARGET_DIRS[@]}"; do
+  if [ -e "${dir}" ]; then
+    owner="$(stat -c '%u:%g' "${dir}" 2>/dev/null || true)"
+    if [ "${owner}" = "0:0" ] || ! s6-setuidgid abc test -w "${dir}" 2>/dev/null; then
+      echo "[init-wechat-perms] Adjusting ownership of ${dir} (was ${owner}) for abc..."
+      chown -R abc:abc "${dir}" || true
+    fi
+  fi
+done

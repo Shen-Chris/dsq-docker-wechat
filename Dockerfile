@@ -1,105 +1,99 @@
+# 基础镜像：LinuxServer Selkies + Debian Trixie + XFCE4
+FROM ghcr.io/linuxserver/webtop:debian-xfce
+
 ARG WECHAT_URL="https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb"
-
-# 基础镜像
-FROM consol/debian-xfce-vnc:latest
+ARG RIME_ICE_URL="https://github.com/iDvel/rime-ice/archive/refs/heads/main.zip"
+ARG USE_CN_MIRROR="false"
 
 # ----------------------------------
-LABEL org.opencontainers.image.description="dsq-docker-wechat v1.1 版本更新\n\
-- 主要新增: sudo \n\
-- 版本时间: 2025.8.14 - 2025.10.13 \n\
-\n\
-测试版本，有问题请提交(issue)[https://github.com/Shen-Chris/dsq-docker-wechat]"
+LABEL org.opencontainers.image.description="dsq-docker-wechat v1.3 版本更新\n\
+- 迁移至 LinuxServer Selkies + XFCE4（浏览器/Nginx HTTPS 原生双向音频与麦克风、UTF-8 中文与图片剪贴板）\n\
+- 预装并预编译雾凇拼音（Fcitx5 + Rime-ice），启动即用\n\
+- 采用 PUID/PGID 与 s6 启动权限修复，兼容 /config 及子目录直接挂载\n\
+有问题请提交 issue: https://github.com/Shen-Chris/dsq-docker-wechat"
 # ----------------------------------
 
-# 切换到 root 用户进行系统级安装
-USER root
+ENV TITLE="dsq-docker-wechat" \
+    PIXELFLUX_WAYLAND="false" \
+    LC_ALL="zh_CN.UTF-8" \
+    LANG="zh_CN.UTF-8" \
+    LANGUAGE="zh_CN:zh" \
+    TZ="Asia/Shanghai" \
+    GTK_IM_MODULE="fcitx" \
+    QT_IM_MODULE="fcitx" \
+    QT_IM_MODULES="fcitx;ibus" \
+    XMODIFIERS="@im=fcitx" \
+    SDL_IM_MODULE="fcitx" \
+    INPUT_METHOD="fcitx" \
+    AUTO_START_WECHAT="true"
 
-ARG WECHAT_URL
+# 可选切换国内 Debian 镜像源
+RUN if [ "${USE_CN_MIRROR}" = "true" ]; then \
+      [ -f /etc/apt/sources.list ] && sed -i 's/deb.debian.org/mirrors.aliyun.com/g; s/security.debian.org/mirrors.aliyun.com/g' /etc/apt/sources.list; \
+      [ -f /etc/apt/sources.list.d/debian.sources ] && sed -i 's/deb.debian.org/mirrors.aliyun.com/g; s/security.debian.org/mirrors.aliyun.com/g' /etc/apt/sources.list.d/debian.sources; \
+    fi
 
-# 更换为国内镜像源以加速
-RUN sed -i 's/deb.debian.org/mirrors.aliyun.com/g' /etc/apt/sources.list.d/debian.sources
-
-# 安装所有依赖
-RUN \
-    apt-get update && \
-    apt-get install -y --no-install-recommends \
-        # --- 核心工具 ---
-        gosu wget sudo \
-        mousepad \
-        # --- 基础字体与环境 ---
-        fonts-wqy-zenhei fonts-noto-cjk fonts-noto-color-emoji locales \
-        # --- 微信运行时库 (ldd分析得出) ---
-        libatomic1 libxkbcommon-x11-0 libxcb-xkb1 libxcb-icccm4 \
-        libxcb-image0 libxcb-render-util0 libxcb-keysyms1 \
-        # --- 中文输入法框架和引擎 (Fcitx5) -
-        im-config \
-        fcitx5 fcitx5-chinese-addons fcitx5-material-color fcitx5-frontend-gtk3 fcitx5-frontend-qt5 \
-        # ---音频 ---
-        pulseaudio pulseaudio-utils \
+# 安装中文字体、微信运行时依赖、Fcitx5 与 Rime 输入法
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      # --- 基础工具 ---
+      wget curl unzip ca-certificates \
+      # --- 字体与中文环境 ---
+      fonts-wqy-zenhei fonts-noto-cjk fonts-noto-color-emoji locales \
+      # --- 微信运行时库 ---
+      libatomic1 libxkbcommon-x11-0 libxcb-xkb1 libxcb-icccm4 \
+      libxcb-image0 libxcb-render-util0 libxcb-keysyms1 \
+      # --- Fcitx5 + Rime (雾凇拼音) ---
+      im-config \
+      fcitx5 fcitx5-rime fcitx5-chinese-addons fcitx5-material-color \
+      fcitx5-frontend-gtk3 fcitx5-frontend-gtk4 \
+      fcitx5-frontend-qt5 fcitx5-frontend-qt6 \
+      fcitx5-config-qt librime-bin \
     && \
-    # 配置中文环境
+    # 生成中文 locale
     sed -i -e 's/# zh_CN.UTF-8 UTF-8/zh_CN.UTF-8 UTF-8/' /etc/locale.gen && \
     locale-gen && \
-    # 清理
-    apt-get clean && rm -rf /var/lib/apt/lists/*
+    # 写入系统级输入法环境变量
+    printf '\nGTK_IM_MODULE=fcitx\nQT_IM_MODULE=fcitx\nQT_IM_MODULES=fcitx;ibus\nXMODIFIERS=@im=fcitx\nSDL_IM_MODULE=fcitx\nINPUT_METHOD=fcitx\n' >> /etc/environment && \
+    # 清理缓存
+    apt-get clean && rm -rf /var/lib/apt/lists/* /var/tmp/* /tmp/*
 
-# 创建普通用户
-RUN useradd -ms /bin/bash -u 1000 headless || true
-# 配置sudo，授予headless用户免密权限
-RUN echo 'headless ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/headless-nopasswd
-
-# 下载并安装微信
-RUN echo "Downloading from: ${WECHAT_URL}" && \
+# 下载并安装官方 Linux x86_64 微信
+RUN echo "Downloading WeChat from: ${WECHAT_URL}" && \
     wget -O /tmp/weixin.deb "${WECHAT_URL}" && \
     apt-get update && \
-    apt-get install -y /tmp/weixin.deb && \
-    rm /tmp/weixin.deb
+    DEBIAN_FRONTEND=noninteractive apt-get install -y /tmp/weixin.deb && \
+    rm -f /tmp/weixin.deb && \
+    # 为容器环境中的内嵌浏览器/小程序进程添加 --no-sandbox 包装脚本
+    appex="$(find /opt -maxdepth 5 -type f -name WeChatAppEx 2>/dev/null | head -n 1)" && \
+    if [ -n "${appex}" ]; then \
+      echo "Wrapping WeChatAppEx at: ${appex}"; \
+      mv "${appex}" "${appex}-real"; \
+      printf '#!/bin/bash\nexec "%s-real" --no-sandbox "$@"\n' "${appex}" > "${appex}"; \
+      chmod +x "${appex}"; \
+    fi && \
+    apt-get clean && rm -rf /var/lib/apt/lists/* /var/tmp/* /tmp/*
 
-# 环境变量
-RUN echo '#!/bin/sh\n\
-export LANG="zh_CN.UTF-8"\n\
-export LC_ALL="zh_CN.UTF-8"\n\
-export GTK_IM_MODULE="fcitx"\n\
-export QT_IM_MODULE="fcitx"\n\
-export XMODIFIERS="@im=fcitx"' > /etc/X11/Xsession.d/99-custom-im-env && \
-    chmod +x /etc/X11/Xsession.d/99-custom-im-env
-RUN echo '\n\
-export LANG="zh_CN.UTF-8"\n\
-export LC_ALL="zh_CN.UTF-8"\n\
-export GTK_IM_MODULE="fcitx"\n\
-export QT_IM_MODULE="fcitx"\n\
-export XMODIFIERS="@im=fcitx"' >> /headless/.bashrc
+# 预装并预编译雾凇拼音 (rime-ice) 到 /defaults/rime-ice
+RUN echo "Downloading rime-ice from: ${RIME_ICE_URL}" && \
+    mkdir -p /defaults/rime-ice/build && \
+    wget -qO /tmp/rime-ice.zip "${RIME_ICE_URL}" && \
+    unzip -q /tmp/rime-ice.zip -d /tmp/rime-ice-extract && \
+    cp -r /tmp/rime-ice-extract/rime-ice-main/. /defaults/rime-ice/ && \
+    rm -rf /tmp/rime-ice.zip /tmp/rime-ice-extract && \
+    rime_deployer --build /defaults/rime-ice /usr/share/rime-data /defaults/rime-ice/build && \
+    test -n "$(ls -A /defaults/rime-ice/build)" && \
+    echo "Rime-ice pre-compile finished. Built files:" && \
+    ls -la /defaults/rime-ice/build | head -n 30
 
-# im-config 官方方式配置输入法
-# RUN im-config -n fcitx5
+# 复制 LinuxServer overlay 配置与启动脚本
+COPY root/ /
+RUN chmod +x \
+      /defaults/startwm.sh \
+      /usr/local/bin/wechat-launch \
+      /etc/s6-overlay/s6-rc.d/init-wechat-perms/run
 
-# 配置VNC核心启动脚本
-RUN mkdir -p /home/headless/.vnc
-COPY xstartup /home/headless/.vnc/xstartup
-RUN chmod +x /home/headless/.vnc/xstartup
+# 3000: HTTP (供 Nginx 反向代理), 3001: HTTPS (自签名直连)
+EXPOSE 3000 3001
 
-# 复制音频自启动脚本
-COPY pulse-autostart.sh /usr/local/bin/pulse-autostart.sh
-RUN chmod +x /usr/local/bin/pulse-autostart.sh
-
-# 为 headless 用户创建所有自动启动项
-RUN mkdir -p /home/headless/.config/autostart && \
-    echo '[Desktop Entry]\nName=WeChat\nExec=/usr/bin/wechat --no-sandbox\nType=Application' > /home/headless/.config/autostart/wechat.desktop && \
-    echo '[Desktop Entry]\nName=Fcitx5\nExec=fcitx5\nType=Application' > /home/headless/.config/autostart/fcitx5.desktop && \
-    echo '[Desktop Entry]\nName=PulseAudio\nExec=/usr/local/bin/pulse-autostart.sh\nType=Application' > /home/headless/.config/autostart/pulseaudio.desktop
-
-# Fcitx5配置
-COPY fcitx5_profile /headless/.config/fcitx5/profile
-# 权限
-RUN chown -R 1000:1000 /home/headless/.config/autostart /headless/.config/fcitx5/profile
-
-# 加入音频相关的组
-RUN usermod -a -G audio,pulse-access headless
-
-# 集成权限修复脚本
-COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh
-
-# 设置入口点
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
-CMD ["/dockerstartup/vnc_startup.sh", "--wait"]
+VOLUME /config

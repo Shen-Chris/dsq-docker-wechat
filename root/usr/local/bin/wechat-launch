@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -e
+
+export LANG="${LC_ALL:-zh_CN.UTF-8}"
+export LANGUAGE="${LANGUAGE:-zh_CN:zh}"
+export LC_ALL="${LC_ALL:-zh_CN.UTF-8}"
+export GTK_IM_MODULE=fcitx
+export QT_IM_MODULE=fcitx
+export QT_IM_MODULES="fcitx;ibus"
+export XMODIFIERS="@im=fcitx"
+export SDL_IM_MODULE=fcitx
+export INPUT_METHOD=fcitx
+
+# Ensure Fcitx5 is running before starting WeChat
+if ! pgrep -u "$(id -u)" -x fcitx5 >/dev/null 2>&1; then
+  nohup /usr/bin/fcitx5 -d >/dev/null 2>&1 &
+  for _ in $(seq 1 50); do
+    if pgrep -u "$(id -u)" -x fcitx5 >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.1
+  done
+  sleep 0.5
+fi
+
+exec /usr/bin/wechat "$@"
