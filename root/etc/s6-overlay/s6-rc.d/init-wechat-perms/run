@@ -1,24 +1,139 @@
 #!/usr/bin/with-contenv bash
 
-# Repair ownership on bind-mounted WeChat directories only when root-owned
-# or not writable by the remapped abc user (PUID:PGID).
-TARGET_DIRS=(
+# ==========================================================
+# Part A: Custom sudo password support for user `abc`
+# Priority: DISABLE_SUDO=true > SUDO_PASSWORD_FILE > SUDO_PASSWORD > SUDO_PASSWORD_HASH
+# Note: Never log or echo password values; scrub them from s6 env afterward.
+# ==========================================================
+SUDOERS_OVERRIDE="/etc/sudoers.d/99-abc-passwd"
+
+scrub_sudo_env() {
+  rm -f \
+    /run/s6/container_environment/SUDO_PASSWORD \
+    /run/s6/container_environment/SUDO_PASSWORD_HASH
+}
+
+apply_sudo_passwd_override() {
+  printf 'abc ALL=(ALL:ALL) PASSWD: ALL\n' > "${SUDOERS_OVERRIDE}"
+  chown root:root "${SUDOERS_OVERRIDE}"
+  chmod 0440 "${SUDOERS_OVERRIDE}"
+  if ! visudo -cf "${SUDOERS_OVERRIDE}" >/dev/null 2>&1; then
+    echo "[init-wechat-perms] ERROR: visudo validation failed for ${SUDOERS_OVERRIDE}, removing."
+    rm -f "${SUDOERS_OVERRIDE}"
+    return 1
+  fi
+  return 0
+}
+
+if [[ "${DISABLE_SUDO,,}" == "true" ]]; then
+  rm -f "${SUDOERS_OVERRIDE}"
+  scrub_sudo_env
+else
+  sudo_mode=""
+  sudo_val=""
+
+  if [[ -n "${SUDO_PASSWORD_FILE}" ]]; then
+    if [[ -r "${SUDO_PASSWORD_FILE}" ]]; then
+      sudo_val="$(cat "${SUDO_PASSWORD_FILE}")"
+      sudo_val="${sudo_val%$'\n'}"
+      sudo_val="${sudo_val%$'\r'}"
+      if [[ -n "${sudo_val}" ]]; then
+        sudo_mode="plain"
+      else
+        echo "[init-wechat-perms] WARNING: SUDO_PASSWORD_FILE (${SUDO_PASSWORD_FILE}) is empty."
+      fi
+    else
+      echo "[init-wechat-perms] WARNING: SUDO_PASSWORD_FILE (${SUDO_PASSWORD_FILE}) is not readable."
+    fi
+  elif [[ -n "${SUDO_PASSWORD}" ]]; then
+    sudo_mode="plain"
+    sudo_val="${SUDO_PASSWORD}"
+  elif [[ -n "${SUDO_PASSWORD_HASH}" ]]; then
+    sudo_mode="hash"
+    sudo_val="${SUDO_PASSWORD_HASH}"
+  fi
+
+  if [[ "${sudo_mode}" == "plain" ]]; then
+    if printf 'abc:%s\n' "${sudo_val}" | chpasswd; then
+      if apply_sudo_passwd_override; then
+        echo "[init-wechat-perms] Configured custom sudo password for user abc."
+      fi
+    else
+      echo "[init-wechat-perms] ERROR: Failed to set custom sudo password for user abc."
+    fi
+    scrub_sudo_env
+    unset sudo_val
+  elif [[ "${sudo_mode}" == "hash" ]]; then
+    if printf 'abc:%s\n' "${sudo_val}" | chpasswd -e; then
+      if apply_sudo_passwd_override; then
+        echo "[init-wechat-perms] Configured custom sudo password hash for user abc."
+      fi
+    else
+      echo "[init-wechat-perms] ERROR: Failed to set custom sudo password hash for user abc."
+    fi
+    scrub_sudo_env
+    unset sudo_val
+  else
+    # No custom sudo password provided; preserve default passwordless sudo behavior
+    rm -f "${SUDOERS_OVERRIDE}"
+  fi
+fi
+
+# ==========================================================
+# Part B: Safe, fast, symlink-proof ownership repair
+# ==========================================================
+SMALL_CONFIG_DIRS=(
   "/config/.xwechat"
-  "/config/xwechat_files"
+  "/config/.config/fcitx5"
+  "/config/.local/share/fcitx5"
+)
+
+LARGE_DATA_DIRS=(
   "/config/文档"
   "/config/文档/xwechat_files"
+  "/config/xwechat_files"
   "/config/下载"
   "/config/Downloads"
   "/wechat_data"
   "/wechat_files"
 )
 
-for dir in "${TARGET_DIRS[@]}"; do
-  if [ -e "${dir}" ]; then
+for dir in "${SMALL_CONFIG_DIRS[@]}"; do
+  if [ -e "${dir}" ] && [ ! -L "${dir}" ]; then
     owner="$(stat -c '%u:%g' "${dir}" 2>/dev/null || true)"
+    need_fix=""
     if [ "${owner}" = "0:0" ] || ! s6-setuidgid abc test -w "${dir}" 2>/dev/null; then
-      echo "[init-wechat-perms] Adjusting ownership of ${dir} (was ${owner}) for abc..."
-      chown -R abc:abc "${dir}" || true
+      need_fix="top-level ${owner}"
+    elif [ -n "$(find "${dir}" -maxdepth 3 ! -type l \( ! -user abc -o ! -group abc \) -print -quit 2>/dev/null)" ]; then
+      need_fix="nested mismatched owner"
     fi
+    if [ -n "${need_fix}" ]; then
+      echo "[init-wechat-perms] Adjusting ownership of ${dir} (${need_fix}) for abc..."
+      chown -Rh abc:abc "${dir}" || true
+    fi
+  fi
+done
+
+for dir in "${LARGE_DATA_DIRS[@]}"; do
+  if [ -e "${dir}" ] && [ ! -L "${dir}" ]; then
+    if [[ "${FIX_PERMS,,}" == "all" ]]; then
+      echo "[init-wechat-perms] FIX_PERMS=all: recursively adjusting ownership of ${dir} for abc..."
+      chown -Rh abc:abc "${dir}" || true
+    else
+      owner="$(stat -c '%u:%g' "${dir}" 2>/dev/null || true)"
+      if [ "${owner}" = "0:0" ] || ! s6-setuidgid abc test -w "${dir}" 2>/dev/null; then
+        echo "[init-wechat-perms] Adjusting top-level ownership of ${dir} (was ${owner}) for abc..."
+        chown -h abc:abc "${dir}" || true
+        find "${dir}" -maxdepth 2 ! -type l -user 0 -exec chown -h abc:abc {} + 2>/dev/null || true
+      fi
+    fi
+  fi
+done
+
+# Non-destructive warning for dangling symlinks left behind by legacy v1.1/v1.2 entrypoint.sh
+for legacy_link in "/config/.xwechat/All Users" "/config/.xwechat/xwechat_files"; do
+  if [ -L "${legacy_link}" ] && [ ! -e "${legacy_link}" ]; then
+    target="$(readlink "${legacy_link}" 2>/dev/null || true)"
+    echo "[init-wechat-perms] WARNING: Detected dangling legacy symlink '${legacy_link}' -> '${target}' (left by v1.1/v1.2 entrypoint.sh). Remove it or mount the target path if migrating."
   fi
 done

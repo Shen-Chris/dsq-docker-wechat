@@ -1,15 +1,20 @@
 # 基础镜像：LinuxServer Selkies + Debian Trixie + XFCE4
 FROM ghcr.io/linuxserver/webtop:debian-xfce
 
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
 ARG WECHAT_URL="https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb"
-ARG RIME_ICE_URL="https://github.com/iDvel/rime-ice/archive/refs/heads/main.zip"
+# 锁定 rime-ice 具体 commit，避免浮动 main 分支引入 Lua 脚本供应链风险
+ARG RIME_ICE_REF="1b6b7d8f02889df9a7fb17e6597bcb4b3835c8f9"
+ARG RIME_ICE_URL="https://github.com/iDvel/rime-ice/archive/${RIME_ICE_REF}.zip"
 ARG USE_CN_MIRROR="false"
 
 # ----------------------------------
 LABEL org.opencontainers.image.description="dsq-docker-wechat v1.3 版本更新\n\
 - 迁移至 LinuxServer Selkies + XFCE4（浏览器/Nginx HTTPS 原生双向音频与麦克风、UTF-8 中文与图片剪贴板）\n\
-- 预装并预编译雾凇拼音（Fcitx5 + Rime-ice），启动即用\n\
-- 采用 PUID/PGID 与 s6 启动权限修复，兼容 /config 及子目录直接挂载\n\
+- 预装并预编译雾凇拼音（Fcitx5 + Rime-ice，锁定 commit 避免供应链漂移），启动即用\n\
+- 支持 SUDO_PASSWORD / SUDO_PASSWORD_FILE / SUDO_PASSWORD_HASH 自定义 sudo 密码\n\
+- 采用 PUID/PGID 与防符号链接的 s6 启动权限修复，兼容 /config 及子目录直接挂载\n\
 有问题请提交 issue: https://github.com/Shen-Chris/dsq-docker-wechat"
 # ----------------------------------
 
@@ -27,14 +32,15 @@ ENV TITLE="dsq-docker-wechat" \
     INPUT_METHOD="fcitx" \
     AUTO_START_WECHAT="true"
 
-# 可选切换国内 Debian 镜像源
-RUN if [ "${USE_CN_MIRROR}" = "true" ]; then \
+# 禁用无用的 deb-src 源；可选切换国内 Debian 镜像源；安装依赖与微信
+RUN if [ -f /etc/apt/sources.list ]; then \
+      sed -i 's/^deb-src /# deb-src /' /etc/apt/sources.list; \
+    fi && \
+    if [ "${USE_CN_MIRROR}" = "true" ]; then \
       [ -f /etc/apt/sources.list ] && sed -i 's/deb.debian.org/mirrors.aliyun.com/g; s/security.debian.org/mirrors.aliyun.com/g' /etc/apt/sources.list; \
       [ -f /etc/apt/sources.list.d/debian.sources ] && sed -i 's/deb.debian.org/mirrors.aliyun.com/g; s/security.debian.org/mirrors.aliyun.com/g' /etc/apt/sources.list.d/debian.sources; \
-    fi
-
-# 安装中文字体、微信运行时依赖、Fcitx5 与 Rime 输入法
-RUN apt-get update && \
+    fi && \
+    apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       # --- 基础工具 ---
       wget curl unzip ca-certificates \
@@ -55,35 +61,54 @@ RUN apt-get update && \
     locale-gen && \
     # 写入系统级输入法环境变量
     printf '\nGTK_IM_MODULE=fcitx\nQT_IM_MODULE=fcitx\nQT_IM_MODULES=fcitx;ibus\nXMODIFIERS=@im=fcitx\nSDL_IM_MODULE=fcitx\nINPUT_METHOD=fcitx\n' >> /etc/environment && \
-    # 清理缓存
-    apt-get clean && rm -rf /var/lib/apt/lists/* /var/tmp/* /tmp/*
-
-# 下载并安装官方 Linux x86_64 微信
-RUN echo "Downloading WeChat from: ${WECHAT_URL}" && \
-    wget -O /tmp/weixin.deb "${WECHAT_URL}" && \
-    apt-get update && \
+    # 移除 im-launch 自启动，避免与 XFCE autostart 的 fcitx5 产生竞态
+    rm -f /etc/xdg/autostart/im-launch.desktop && \
+    # 下载并安装官方 Linux x86_64 微信（复用同一份 apt 索引）
+    echo "Downloading WeChat from: ${WECHAT_URL}" && \
+    wget -qO /tmp/weixin.deb "${WECHAT_URL}" && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y /tmp/weixin.deb && \
     rm -f /tmp/weixin.deb && \
     # 为容器环境中的内嵌浏览器/小程序进程添加 --no-sandbox 包装脚本
-    appex="$(find /opt -maxdepth 5 -type f -name WeChatAppEx 2>/dev/null | head -n 1)" && \
+    appex="$(find /opt -maxdepth 5 -type f -name WeChatAppEx 2>/dev/null | head -n 1 || true)" && \
     if [ -n "${appex}" ]; then \
       echo "Wrapping WeChatAppEx at: ${appex}"; \
       mv "${appex}" "${appex}-real"; \
       printf '#!/bin/bash\nexec "%s-real" --no-sandbox "$@"\n' "${appex}" > "${appex}"; \
       chmod +x "${appex}"; \
     fi && \
+    # 统一系统菜单中的微信入口，使其同样经过 wechat-launch
+    if [ -f /usr/share/applications/wechat.desktop ]; then \
+      sed -i 's#^Exec=.*#Exec=/usr/local/bin/wechat-launch %U#' /usr/share/applications/wechat.desktop; \
+    fi && \
+    # 替换 Selkies 网页标题栏/标签页图标为微信图标
+    if [ -f /usr/share/icons/hicolor/256x256/apps/wechat.png ]; then \
+      cp /usr/share/icons/hicolor/256x256/apps/wechat.png /usr/share/selkies/www/icon.png; \
+    fi && \
+    # 清理缓存
     apt-get clean && rm -rf /var/lib/apt/lists/* /var/tmp/* /tmp/*
 
-# 预装并预编译雾凇拼音 (rime-ice) 到 /defaults/rime-ice
+# 预装并预编译雾凇拼音 (rime-ice) 到 /defaults/rime-ice（兼容任意 branch/tag/commit 压缩包）
 RUN echo "Downloading rime-ice from: ${RIME_ICE_URL}" && \
-    mkdir -p /defaults/rime-ice/build && \
+    mkdir -p /defaults/rime-ice/build /tmp/rime-ice-extract && \
     wget -qO /tmp/rime-ice.zip "${RIME_ICE_URL}" && \
     unzip -q /tmp/rime-ice.zip -d /tmp/rime-ice-extract && \
-    cp -r /tmp/rime-ice-extract/rime-ice-main/. /defaults/rime-ice/ && \
+    src_dir="$(find /tmp/rime-ice-extract -mindepth 1 -maxdepth 1 -type d | head -n 1)" && \
+    test -n "${src_dir}" && \
+    cp -r "${src_dir}/." /defaults/rime-ice/ && \
     rm -rf /tmp/rime-ice.zip /tmp/rime-ice-extract && \
     rime_deployer --build /defaults/rime-ice /usr/share/rime-data /defaults/rime-ice/build && \
     test -n "$(ls -A /defaults/rime-ice/build)" && \
-    echo "Rime-ice pre-compile finished. Built files:" && \
+    # 确保 build/* 时间戳严格晚于源文件并写入匹配版本的 user.yaml / installation.yaml，避免首次启动重复编译
+    sleep 1 && \
+    find /defaults/rime-ice/build -type f -exec touch {} + && \
+    fcitx_rime_ver="$(dpkg-query -W -f='${Version}' fcitx5-rime | cut -d- -f1)" && \
+    librime_ver="$(dpkg-query -W -f='${Version}' librime-bin | cut -d+ -f1 | cut -d- -f1)" && \
+    build_ts="$(date +%s)" && \
+    printf 'var:\n  last_build_time: %s\n' "${build_ts}" > /defaults/rime-ice/user.yaml && \
+    printf 'distribution_code_name: "fcitx-rime"\ndistribution_name: Rime\ndistribution_version: %s\ninstall_time: "%s"\ninstallation_id: "dsq-docker-wechat-default"\nrime_version: %s\n' \
+      "${fcitx_rime_ver}" "$(date -u '+%a %b %e %H:%M:%S %Y')" "${librime_ver}" > /defaults/rime-ice/installation.yaml && \
+    chmod -R a+rX /defaults/rime-ice && \
+    echo "Rime-ice pre-compile finished (fcitx5-rime=${fcitx_rime_ver}, librime=${librime_ver}). Built files:" && \
     ls -la /defaults/rime-ice/build | head -n 30
 
 # 复制 LinuxServer overlay 配置与启动脚本

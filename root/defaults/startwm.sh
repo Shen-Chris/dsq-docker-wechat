@@ -24,7 +24,7 @@ fi
 RIME_USER_DIR="${HOME}/.local/share/fcitx5/rime"
 if [ -d /defaults/rime-ice ] && [ ! -f "${RIME_USER_DIR}/rime_ice.schema.yaml" ]; then
   mkdir -p "${RIME_USER_DIR}"
-  cp -rn /defaults/rime-ice/. "${RIME_USER_DIR}/"
+  cp -a /defaults/rime-ice/. "${RIME_USER_DIR}/"
 fi
 
 # Seed Fcitx5 config and profile on first start
