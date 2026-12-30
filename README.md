@@ -20,7 +20,15 @@ v1.3 基于 [LinuxServer Selkies (`ghcr.io/linuxserver/webtop:debian-xfce`)](htt
 
 ## 快速启动
 
-### 1. 自构建镜像
+### 1. 拉取镜像（推荐）
+
+GitHub Actions 会自动为 `v1.3` 分支构建并推送镜像到 GHCR，每月 1 号自动禁用缓存刷新最新微信版本；也可在仓库 **Actions → Docker → Run workflow** 手动触发更新：
+
+```bash
+docker pull ghcr.io/shen-chris/dsq-docker-wechat:v1.3
+```
+
+### 2. 自构建镜像
 
 ```bash
 chmod +x buildImagesLocal.sh
@@ -40,7 +48,7 @@ chmod +x buildImagesWithProxy.sh
 PROXY_URL=http://192.168.1.254:7890 ./buildImagesWithProxy.sh
 ```
 
-### 2. `docker-compose.yml`
+### 3. `docker-compose.yml`
 
 > **注意**：
 > - 请勿设置 `user: "1000:1000"`，否则会跳过容器内的 `PUID`/`PGID` 映射、自定义 `sudo` 密码配置与目录权限修复。
@@ -49,7 +57,7 @@ PROXY_URL=http://192.168.1.254:7890 ./buildImagesWithProxy.sh
 ```yaml
 services:
   wechat:
-    image: dsq-docker-wechat:v1.3 # 或推送到 GHCR 后的镜像地址
+    image: ghcr.io/shen-chris/dsq-docker-wechat:v1.3 # 自构建请改为 dsq-docker-wechat:v1.3
     container_name: dsq-docker-wechat
     hostname: wechat
     # 默认启用 Docker seccomp 隔离；仅在个别旧内核/异常环境下按需取消注释
