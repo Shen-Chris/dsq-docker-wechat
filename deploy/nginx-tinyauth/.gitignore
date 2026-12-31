@@ -2,3 +2,4 @@
 certs/
 tinyauth/
 wechat_config/
+docker-compose.override.yml

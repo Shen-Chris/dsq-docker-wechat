@@ -1,12 +1,14 @@
-# 0. 拒绝直接 IP / 未知域名 SNI 扫描（握手阶段直接断开，不泄露证书与登录入口）
+# 0. 拒绝直接 IP / 未知域名 SNI 扫描（两个端口都在握手阶段直接断开，不泄露证书与登录入口）
 server {
     listen 443 ssl default_server;
+    listen 444 ssl default_server;
     ssl_reject_handshake on;
+    return 444;
 }
 
-# 1. Tinyauth 登录门户
+# 1. Tinyauth 登录门户（模式 1 监听 443，模式 2 同域名跨端口监听 444）
 server {
-    listen 443 ssl;
+    listen ${AUTH_LISTEN_PORT} ssl;
     http2 on;
     server_name ${AUTH_DOMAIN};
 
@@ -14,7 +16,7 @@ server {
     ssl_certificate_key ${AUTH_SSL_KEY};
     ssl_protocols       TLSv1.2 TLSv1.3;
 
-    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header Strict-Transport-Security "max-age=31536000" always;
     add_header X-Content-Type-Options "nosniff" always;
     add_header Referrer-Policy "no-referrer" always;
     add_header X-Frame-Options "DENY" always;
@@ -32,6 +34,7 @@ server {
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header Proxy "";
     }
 
     location / {
@@ -44,6 +47,7 @@ server {
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header Proxy "";
     }
 }
 
@@ -57,9 +61,11 @@ server {
     ssl_certificate_key ${WECHAT_SSL_KEY};
     ssl_protocols       TLSv1.2 TLSv1.3;
 
-    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header Strict-Transport-Security "max-age=31536000" always;
     add_header X-Content-Type-Options "nosniff" always;
     add_header Referrer-Policy "no-referrer" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Content-Security-Policy "frame-ancestors 'self'" always;
 
     # 内部认证子请求（外部不可直接访问）
     location = /tinyauth {
@@ -87,8 +93,12 @@ server {
         proxy_pass http://wechat:3000;
         proxy_http_version 1.1;
 
-        # 避免将 API Key 透传给后端应用
+        # 避免将登录 Cookie、认证头、API Key 或 Proxy (Httpoxy) 头透传给后端应用；隐藏后端重复的 CSP 头
+        proxy_set_header Cookie "";
         proxy_set_header X-Api-Key "";
+        proxy_set_header Authorization "";
+        proxy_set_header Proxy "";
+        proxy_hide_header Content-Security-Policy;
 
         # WebSocket 支持（Selkies 音视频流、输入与剪贴板均复用此连接）
         proxy_set_header Upgrade $http_upgrade;

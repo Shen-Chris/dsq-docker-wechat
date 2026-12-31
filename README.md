@@ -186,7 +186,7 @@ server {
 仅靠容器内置 Basic Auth 暴露公网缺少 2FA 与防爆破保护。按安全性由高到低推荐：
 
 1. **零公网暴露（最安全）**：通过 **WireGuard / Tailscale / SSH 隧道**连入内网后再访问 `127.0.0.1:3000`，公网完全不开放登录入口。
-2. **公网浏览器直连推荐（Nginx `auth_request` + Tinyauth v5 / Authelia）**：提供现代登录页、TOTP 2FA、会话超时与防爆破；当容器仅在内部网络且流量只能经过 Nginx 时，可不设 `PASSWORD` / `SELKIES_BASIC_AUTH_PASSWORD_FILE` 以免双重弹窗。**本仓库已内置一键部署模板：[deploy/nginx-tinyauth/](deploy/nginx-tinyauth/)**（`Nginx SSL + Tinyauth v5 + dsq-docker-wechat`，单 Compose 启动，微信与认证容器均不暴露宿主机端口）。
+2. **公网浏览器直连推荐（Nginx `auth_request` + Tinyauth v5 / Authelia）**：提供现代登录页、TOTP 2FA、会话超时与防爆破；当容器仅在内部网络且流量只能经过 Nginx 时，可不设 `PASSWORD` / `SELKIES_BASIC_AUTH_PASSWORD_FILE` 以免双重弹窗。**本仓库已内置一键部署模板：[deploy/nginx-tinyauth/](deploy/nginx-tinyauth/)**（`Nginx SSL + Tinyauth v5 + dsq-docker-wechat`，原生支持**同端口不同子域**与**同域名不同端口**两种模式，并可叠加 `docker-compose.ssh.yml` 仅在 `127.0.0.1` 保留 SSH 隧道）。
 3. **Cloudflare Access（Zero Trust）+ Tunnel**：无需暴露服务器公网端口和真实 IP，支持邮箱 OTP / SSO 登录，适合个人轻量化部署。
 4. **Nginx 双向 TLS（mTLS）**：校验客户端证书，适合固定 PC 办公设备（手机 iOS 安装/管理证书相对繁琐）。
 5. **仅用 Basic Auth 的最低加固底线**：必须启用 HTTPS + `SELKIES_BASIC_AUTH_PASSWORD_FILE` 独立强密码 + Nginx `limit_req` 限流 + Fail2Ban 自动封禁连续 `401` 的 IP + 容器开启 `DISABLE_SUDO=true`。
