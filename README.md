@@ -1,4 +1,7 @@
-# dsq-docker-wechat (v1.3)
+# dsq-docker-wechat (v1.3新版本无VNC)
+
+- [旧版本v1.2](https://github.com/Shen-Chris/dsq-docker-wechat/tree/v1.2)包含vnc和nginx网页访问
+- 新版本v1.3起只有网页访问，包含 **ssh隧道转发** 和 **公网 Nginx SSL + Tinyauth 2FA 授权登录** 跳转访问网页 两种方式
 
 在 Docker 中运行官方 Linux 版微信（保留完整 **XFCE4** 桌面环境，可自行通过 `sudo dpkg -i *.deb` 扩展安装 QQ / Telegram 等应用），通过浏览器访问。
 
@@ -111,7 +114,7 @@ docker compose up -d
 docker compose --profile '*' down && docker compose up -d
 ```
 
-若开启了 `gateway` / `gateway-subdomain` 且 `AUTH_ENABLE_TOTP=true`，首次启动后扫码绑定 2FA 并删除临时文件：
+若开启了 `gateway` / `gateway-subdomain` 且 `AUTH_ENABLE_TOTP=true`，首次启动后 **扫码绑定 2FA** 并删除临时文件：
 
 ```bash
 cat ./tinyauth/totp-setup.txt
