@@ -1,7 +1,0 @@
-#!/bin/sh
-
-# 启动VNC剪贴板管理器
-vncconfig -nowin &
-
-
-exec /etc/X11/xinit/xinitrc

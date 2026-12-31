@@ -1,5 +1,32 @@
-# 先把微信linux x86安装包下载到本地，和Dockerfile同级目录
-weget https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb -O weixin.deb
+#!/bin/sh
+set -e
 
-# 构建
-docker build --no-cache -t dsq-docker-wechat:latest --build-arg HTTP_PROXY="http://192.168.1.254:7890" --build-arg HTTPS_PROXY="http://192.168.1.254:7890" --build-arg WECHAT_URL="https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb" .
+IMAGE_NAME="${IMAGE_NAME:-dsq-docker-wechat}"
+IMAGE_TAG="${IMAGE_TAG:-v1.3}"
+PROXY_URL="${PROXY_URL:-http://127.0.0.1:7890}"
+USE_CN_MIRROR="${USE_CN_MIRROR:-true}"
+
+WECHAT_DOWNLOAD_URL="${WECHAT_URL:-https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb}"
+
+echo "================================================="
+echo "Starting Docker build for ${IMAGE_NAME}:${IMAGE_TAG} via proxy ${PROXY_URL}"
+echo "================================================="
+
+set -- \
+  -t "${IMAGE_NAME}:${IMAGE_TAG}" \
+  --build-arg "HTTP_PROXY=${PROXY_URL}" \
+  --build-arg "HTTPS_PROXY=${PROXY_URL}" \
+  --build-arg "http_proxy=${PROXY_URL}" \
+  --build-arg "https_proxy=${PROXY_URL}" \
+  --build-arg "WECHAT_URL=${WECHAT_DOWNLOAD_URL}" \
+  --build-arg "USE_CN_MIRROR=${USE_CN_MIRROR}"
+
+if [ -n "${RIME_ICE_URL:-}" ]; then
+  set -- "$@" --build-arg "RIME_ICE_URL=${RIME_ICE_URL}"
+fi
+
+docker build "$@" .
+
+echo "================================================="
+echo "Build complete. Image: ${IMAGE_NAME}:${IMAGE_TAG}"
+echo "================================================="

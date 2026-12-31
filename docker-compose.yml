@@ -1,0 +1,226 @@
+# ==============================================================================
+# dsq-docker-wechat 唯一统一编排文件（支持单容器 / 公网+SSH 一体栈）
+# 使用方式：cp .env.example .env && chmod 600 .env && vim .env && docker compose up -d
+# 通过 .env 中的 COMPOSE_PROFILES 一键切换模式（全局统一只配 AUTH_USER / AUTH_PASSWORD）：
+#   - standalone        : 默认，仅启动微信单容器（绑定 127.0.0.1:3000，内置 AUTH_USER/AUTH_PASSWORD）
+#   - gateway           : 推荐，公网 Nginx SSL + Tinyauth 2FA（同域名双端口）+ 微信 + SSH 本地回环
+#   - gateway-subdomain : 公网 Nginx SSL + Tinyauth 2FA（双子域 443 端口）+ 微信 + SSH 本地回环
+# 切换模式前请先执行：docker compose --profile '*' down
+# ==============================================================================
+
+x-wechat-env: &wechat-env
+  PUID: ${PUID:-1000}
+  PGID: ${PGID:-1000}
+  TZ: ${TZ:-Asia/Shanghai}
+  LC_ALL: zh_CN.UTF-8
+  # 容器内 sudo 权限：默认 DISABLE_SUDO=true 最安全；
+  # 如需在容器内用 sudo 装软件，请设 DISABLE_SUDO=false 并填写 SUDO_PASSWORD（启动后自动从 s6 环境擦除）
+  DISABLE_SUDO: ${DISABLE_SUDO:-true}
+  SUDO_PASSWORD: ${SUDO_PASSWORD:-}
+  START_DOCKER: "false"
+  NO_GAMEPAD: "true"
+  AUTO_START_WECHAT: "true"
+  # --- 微信通知转发（浏览器弹窗默认开启；Bark / Webhook 按需填写）---
+  NOTIFY_ENABLED: ${NOTIFY_ENABLED:-true}
+  NOTIFY_BROWSER: ${NOTIFY_BROWSER:-true}
+  NOTIFY_AUDIO_TRIGGER: ${NOTIFY_AUDIO_TRIGGER:-true}
+  NOTIFY_TRAY_FLASH: ${NOTIFY_TRAY_FLASH:-true}
+  NOTIFY_HIDE_CONTENT: ${NOTIFY_HIDE_CONTENT:-false}
+  NOTIFY_BARK_URL: ${NOTIFY_BARK_URL:-}
+  NOTIFY_BARK_GROUP: ${NOTIFY_BARK_GROUP:-WeChat}
+  NOTIFY_WEBHOOK_URL: ${NOTIFY_WEBHOOK_URL:-}
+  NOTIFY_WEBHOOK_FORMAT: ${NOTIFY_WEBHOOK_FORMAT:-json}
+  NOTIFY_WEBHOOK_TOKEN: ${NOTIFY_WEBHOOK_TOKEN:-}
+
+x-wechat-base: &wechat-base
+  image: ${WECHAT_IMAGE:-ghcr.io/shen-chris/dsq-docker-wechat:v1.3}
+  container_name: dsq-docker-wechat
+  hostname: wechat
+  restart: unless-stopped
+  volumes:
+    - ${WECHAT_CONFIG_DIR:-./wechat_config}:/config
+  ports:
+    # 默认仅绑定宿主机回环 127.0.0.1（供 SSH 隧道或宿主机 Nginx 反代）；
+    # 若跳板机无法 ProxyJump 需绑定局域网 IP，务必配合宿主机防火墙仅放行跳板机 IP。
+    - "${BIND_ADDR:-127.0.0.1}:${HTTP_PORT:-3000}:3000"
+  shm_size: "${SHM_SIZE:-4g}"
+
+x-tinyauth-env: &tinyauth-env
+  TINYAUTH_APPURL: ${TINYAUTH_APPURL:-}
+  TINYAUTH_AUTH_USERSFILE: /data/users.txt
+  TINYAUTH_AUTH_SECURECOOKIE: "true"
+  TINYAUTH_AUTH_SESSIONEXPIRY: ${TINYAUTH_SESSION_EXPIRY:-86400}
+  TINYAUTH_AUTH_SESSIONMAXLIFETIME: ${TINYAUTH_SESSION_MAX_LIFETIME:-604800}
+  TINYAUTH_AUTH_LOGINMAXRETRIES: ${TINYAUTH_LOGIN_MAX_RETRIES:-5}
+  TINYAUTH_AUTH_LOGINTIMEOUT: ${TINYAUTH_LOGIN_TIMEOUT:-300}
+  TINYAUTH_AUTH_TRUSTEDPROXIES: 172.16.0.0/12,10.0.0.0/8,192.168.0.0/16
+  TINYAUTH_DATABASE_PATH: /data/tinyauth.db
+  TINYAUTH_RESOURCES_PATH: /data/resources
+  TINYAUTH_LABELPROVIDER: none
+  TINYAUTH_ANALYTICS_ENABLED: "false"
+  TINYAUTH_UI_TITLE: ${TINYAUTH_UI_TITLE:-WeChat Login}
+
+x-tinyauth-base: &tinyauth-base
+  image: ghcr.io/tinyauthapp/tinyauth:v5
+  container_name: dsq-wechat-tinyauth
+  restart: unless-stopped
+  user: "${PUID:-1000}:${PGID:-1000}"
+  read_only: true
+  tmpfs:
+    - /tmp:noexec,nosuid,size=16m
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  depends_on:
+    tinyauth-init:
+      condition: service_completed_successfully
+  # 不向宿主机映射端口：仅允许同 auth_net 内的 Nginx 通过 internal location 访问
+  volumes:
+    - ./tinyauth:/data
+  networks:
+    auth_net:
+      aliases:
+        - tinyauth
+
+x-nginx-env: &nginx-env
+  # 仅替换以下变量，避免 envsubst 清空 Nginx 内置变量（如 $http_host、$connection_upgrade）
+  NGINX_ENVSUBST_FILTER: "^(WECHAT_DOMAIN|AUTH_DOMAIN|AUTH_LISTEN_PORT|WECHAT_SSL_CERT|WECHAT_SSL_KEY|AUTH_SSL_CERT|AUTH_SSL_KEY)$$"
+  WECHAT_DOMAIN: ${WECHAT_DOMAIN:-}
+  WECHAT_SSL_CERT: ${WECHAT_SSL_CERT:-/etc/nginx/certs/fullchain.pem}
+  WECHAT_SSL_KEY: ${WECHAT_SSL_KEY:-/etc/nginx/certs/privkey.pem}
+  AUTH_SSL_CERT: ${AUTH_SSL_CERT:-/etc/nginx/certs/fullchain.pem}
+  AUTH_SSL_KEY: ${AUTH_SSL_KEY:-/etc/nginx/certs/privkey.pem}
+
+x-nginx-base: &nginx-base
+  image: nginx:1.27-alpine
+  container_name: dsq-wechat-nginx
+  restart: unless-stopped
+  read_only: true
+  tmpfs:
+    - /var/cache/nginx:noexec,nosuid,size=64m
+    - /run:noexec,nosuid,size=8m
+    - /etc/nginx/conf.d:noexec,nosuid,size=4m
+    - /tmp:noexec,nosuid,size=8m
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  cap_add:
+    - NET_BIND_SERVICE
+    - CHOWN
+    - SETGID
+    - SETUID
+    - DAC_OVERRIDE
+  volumes:
+    - ./deploy/nginx-tinyauth/nginx/00-common.conf:/etc/nginx/conf.d/00-common.conf:ro
+    - ./deploy/nginx-tinyauth/nginx/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+    - ${SSL_CERTS_DIR:-./certs}:/etc/nginx/certs:ro
+  networks:
+    - auth_net
+    - wechat_net
+
+services:
+  # --- 模式 1: standalone（默认）仅启动微信单容器，内部自动把 AUTH_* 映射到 Selkies 原生变量 ---
+  wechat:
+    <<: *wechat-base
+    profiles: ["standalone"]
+    environment:
+      <<: *wechat-env
+      CUSTOM_USER: ${AUTH_USER:-wechat}
+      PASSWORD: ${AUTH_PASSWORD:-}
+
+  # --- 模式 2 & 3: gateway / gateway-subdomain（公网 Nginx SSL + Tinyauth 2FA + 内网 SSH 回环）---
+  # 故意不向 wechat 传入 PASSWORD/AUTH_PASSWORD，避免与 Tinyauth 产生双重登录弹窗；
+  # SSH 隧道仅绑定宿主机 127.0.0.1:${HTTP_PORT:-3000}，由 SSH 本身提供强认证。
+  wechat-gateway:
+    <<: *wechat-base
+    profiles: ["gateway", "gateway-subdomain"]
+    environment:
+      <<: *wechat-env
+    networks:
+      wechat_net:
+        aliases:
+          - wechat
+
+  # 一次性初始化任务：根据 .env 的 AUTH_USER / AUTH_PASSWORD / AUTH_ENABLE_TOTP 自动生成 users.txt
+  # 若 ./tinyauth/users.txt 已存在则仅校验权限与安全告警后退出，不输出任何密码/哈希/密钥到日志
+  tinyauth-init:
+    image: ghcr.io/tinyauthapp/tinyauth:v5
+    container_name: dsq-wechat-tinyauth-init
+    profiles: ["gateway", "gateway-subdomain"]
+    restart: "no"
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    entrypoint: ["/bin/sh", "/usr/local/bin/tinyauth-init.sh"]
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      AUTH_USER: ${AUTH_USER:-wechat}
+      AUTH_PASSWORD: ${AUTH_PASSWORD:-}
+      AUTH_ENABLE_TOTP: ${AUTH_ENABLE_TOTP:-true}
+    volumes:
+      - ./tinyauth:/data
+      - ./deploy/nginx-tinyauth/tinyauth-init.sh:/usr/local/bin/tinyauth-init.sh:ro
+
+  # 同域名双端口模式：默认关闭子域共享，签发严格 Host-Only Cookie（兼容单域名与根级 DDNS）
+  tinyauth:
+    <<: *tinyauth-base
+    profiles: ["gateway"]
+    environment:
+      <<: *tinyauth-env
+      TINYAUTH_AUTH_SUBDOMAINSENABLED: "${TINYAUTH_SUBDOMAINSENABLED:-false}"
+
+  # 双子域 443 模式：默认开启父域共享 Cookie（AUTH_DOMAIN 与 WECHAT_DOMAIN 须同属一个父域）
+  tinyauth-subdomain:
+    <<: *tinyauth-base
+    profiles: ["gateway-subdomain"]
+    environment:
+      <<: *tinyauth-env
+      TINYAUTH_AUTH_SUBDOMAINSENABLED: "${TINYAUTH_SUBDOMAINSENABLED:-true}"
+
+  nginx:
+    <<: *nginx-base
+    profiles: ["gateway"]
+    ports:
+      - "${HTTPS_PORT:-8443}:443"
+      - "${AUTH_HTTPS_PORT:-8444}:444"
+    environment:
+      <<: *nginx-env
+      AUTH_DOMAIN: ${WECHAT_DOMAIN:-}
+      AUTH_LISTEN_PORT: "444"
+    depends_on:
+      - tinyauth
+      - wechat-gateway
+
+  nginx-subdomain:
+    <<: *nginx-base
+    profiles: ["gateway-subdomain"]
+    ports:
+      - "${HTTPS_PORT:-443}:443"
+    environment:
+      <<: *nginx-env
+      AUTH_DOMAIN: ${AUTH_DOMAIN:-}
+      AUTH_LISTEN_PORT: "443"
+    depends_on:
+      - tinyauth-subdomain
+      - wechat-gateway
+
+networks:
+  # 隔离认证网络（无外网出口）：仅连接 nginx <-> tinyauth，阻断 wechat 横向访问 tinyauth:3000 与 tinyauth 外联
+  auth_net:
+    driver: bridge
+    internal: true
+  # 业务网络：仅连接 nginx <-> wechat（供 wechat 连接腾讯服务器与 nginx 对外映射端口）
+  wechat_net:
+    driver: bridge

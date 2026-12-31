@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -e
+
+export LANG="${LC_ALL:-zh_CN.UTF-8}"
+export LANGUAGE="${LANGUAGE:-zh_CN:zh}"
+export LC_ALL="${LC_ALL:-zh_CN.UTF-8}"
+export GTK_IM_MODULE=fcitx
+export QT_IM_MODULE=fcitx
+export QT_IM_MODULES="fcitx;ibus"
+export XMODIFIERS="@im=fcitx"
+export SDL_IM_MODULE=fcitx
+export INPUT_METHOD=fcitx
+export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-XFCE}"
+export DESKTOP_SESSION="${DESKTOP_SESSION:-xfce}"
+
+# Ensure Fcitx5 is running before starting WeChat
+if ! pgrep -u "$(id -u)" -x fcitx5 >/dev/null 2>&1; then
+  nohup /usr/bin/fcitx5 -d >/dev/null 2>&1 &
+  for _ in $(seq 1 50); do
+    if pgrep -u "$(id -u)" -x fcitx5 >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.1
+  done
+  sleep 0.5
+fi
+
+# Wait briefly for XFCE StatusNotifierWatcher so Qt registers a D-Bus tray icon cleanly
+if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v gdbus >/dev/null 2>&1; then
+  for _ in $(seq 1 30); do
+    if gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+      --method org.freedesktop.DBus.NameHasOwner org.kde.StatusNotifierWatcher 2>/dev/null | grep -q "true"; then
+      break
+    fi
+    sleep 0.1
+  done
+fi
+
+exec /usr/bin/wechat "$@"

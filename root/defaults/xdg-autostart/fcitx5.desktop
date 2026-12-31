@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Fcitx5
+Exec=/usr/bin/fcitx5 -d
+OnlyShowIn=XFCE;
+X-GNOME-Autostart-enabled=true

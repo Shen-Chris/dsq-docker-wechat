@@ -1,0 +1,991 @@
+#!/usr/bin/env python3
+"""Passive notification bridge for dsq-docker-wechat.
+
+Forwards matching desktop notifications (default: WeChat) from three passive OS signals:
+  1. D-Bus org.freedesktop.Notifications.Notify (native rich banners, e.g. Wayland)
+  2. D-Bus org.kde.StatusNotifierItem tray icon flashing (works on X11 even when muted)
+  3. PulseAudio sink-input rising edges from exact matching process binary (works on X11
+     even while WeChat stays focused inside XFCE when the browser tab is in background)
+
+Outputs:
+  1. In-place JSON event ring for Selkies browser system popups / tab flash
+  2. Bark API V2 (POST <base>/push JSON)
+  3. Generic Webhook (json / wecom / feishu / dingtalk / ntfy)
+
+Security & privacy:
+  - Purely passive OS-level observation (never hooks WeChat or replies to bus calls).
+  - Never logs URLs, keys, tokens, or notification message contents.
+"""
+
+import collections
+import fcntl
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from gi.repository import Gio, GLib
+
+EVENTS_PATH = "/usr/share/selkies/web/dsq-notify-events.json"
+MAX_EVENTS = 20
+QUEUE_MAX = 128
+HTTP_TIMEOUT = 6
+MAX_APP_LEN = 64
+MAX_TITLE_LEN = 128
+MAX_BODY_LEN = 500
+MAX_SENDER_CACHE = 256
+MAX_SNI_SENDERS = 64
+SNI_FLASH_WINDOW_S = 3.0
+SNI_FLASH_MIN_SPAN_S = 0.6
+SNI_FLASH_MIN_TICKS = 3
+SNI_FLASH_QUIET_RESET_S = 3.5
+RICH_SUPPRESS_PASSIVE_S = 5.0
+CROSS_PASSIVE_DEDUP_MIN_S = 4.0
+PASSIVE_FALLBACK_BODY = "你收到一条新消息"
+ALLOWED_BARK_LEVELS = {"active", "timeSensitive", "passive", "critical"}
+ALLOWED_WEBHOOK_FORMATS = {"json", "wecom", "feishu", "dingtalk", "ntfy"}
+PA_EVENT_RE = re.compile(r"^Event '(new|change|remove)' on sink-input #(\d+)\b")
+
+
+def strip_header_ctl(val):
+    return str(val or "").replace("\r", "").replace("\n", "").strip()
+
+
+def clean_text(val, max_len, allow_newlines=False):
+    text = str(val or "")
+    if allow_newlines:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if allow_newlines and ch == "\n":
+            out.append(ch)
+        elif code < 32 or code == 127:
+            continue
+        else:
+            out.append(ch)
+    cleaned = "".join(out).strip()
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 1] + "…"
+    return cleaned
+
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Never follow 3xx redirects so Bearer tokens and message contents cannot leak elsewhere.
+        return None
+
+
+_HTTP_OPENER = urllib.request.build_opener(NoRedirectHandler())
+
+
+def env_bool(name, default=True):
+    raw = os.environ.get(name, "")
+    if raw == "":
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off", "none"}
+
+
+def env_secret(name):
+    file_path = os.environ.get(name + "_FILE", "").strip()
+    if file_path:
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                val = f.read().strip()
+                if val:
+                    return val
+        except OSError:
+            print(f"[dsq-notify] WARNING: Could not read {name}_FILE.", flush=True)
+    return os.environ.get(name, "").strip()
+
+
+def env_int(name, default, lo, hi):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return max(lo, min(hi, val))
+
+
+def is_http_url(url):
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def parse_bark_config():
+    raw_url = env_secret("NOTIFY_BARK_URL")
+    if not raw_url:
+        return None
+    if not is_http_url(raw_url):
+        print("[dsq-notify] WARNING: Ignoring invalid NOTIFY_BARK_URL scheme.", flush=True)
+        return None
+
+    parsed = urllib.parse.urlsplit(raw_url)
+    path = parsed.path.rstrip("/")
+    explicit_key = env_secret("NOTIFY_BARK_KEY")
+
+    if path.endswith("/push"):
+        if not explicit_key:
+            print("[dsq-notify] WARNING: NOTIFY_BARK_URL ends with /push but NOTIFY_BARK_KEY is empty.", flush=True)
+            return None
+        endpoint = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+        device_key = explicit_key
+    else:
+        if "/" in path:
+            base_path, last_seg = path.rsplit("/", 1)
+        else:
+            base_path, last_seg = "", path.lstrip("/")
+        if explicit_key:
+            # Explicit key passed alongside base URL (e.g. https://api.day.app)
+            endpoint_path = (path + "/push") if path else "/push"
+            endpoint = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, endpoint_path, "", ""))
+            device_key = explicit_key
+        elif last_seg:
+            endpoint_path = (base_path + "/push") if base_path else "/push"
+            endpoint = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, endpoint_path, "", ""))
+            device_key = urllib.parse.unquote(last_seg)
+        else:
+            print("[dsq-notify] WARNING: Could not determine Bark device_key from NOTIFY_BARK_URL.", flush=True)
+            return None
+
+    level = strip_header_ctl(os.environ.get("NOTIFY_BARK_LEVEL", "active"))
+    if level not in ALLOWED_BARK_LEVELS:
+        level = "active"
+
+    icon = strip_header_ctl(os.environ.get("NOTIFY_BARK_ICON", ""))
+    if icon and not is_http_url(icon):
+        icon = ""
+
+    click_url = strip_header_ctl(os.environ.get("NOTIFY_BARK_CLICK_URL", ""))
+    if click_url and not is_http_url(click_url):
+        click_url = ""
+
+    return {
+        "endpoint": endpoint,
+        "device_key": device_key,
+        "group": strip_header_ctl(os.environ.get("NOTIFY_BARK_GROUP", "WeChat")) or "WeChat",
+        "sound": strip_header_ctl(os.environ.get("NOTIFY_BARK_SOUND", "")),
+        "level": level,
+        "icon": icon,
+        "url": click_url,
+    }
+
+
+def parse_webhook_config():
+    url = env_secret("NOTIFY_WEBHOOK_URL")
+    if not url:
+        return None
+    if not is_http_url(url):
+        print("[dsq-notify] WARNING: Ignoring invalid NOTIFY_WEBHOOK_URL scheme.", flush=True)
+        return None
+
+    fmt = os.environ.get("NOTIFY_WEBHOOK_FORMAT", "json").strip().lower()
+    if fmt not in ALLOWED_WEBHOOK_FORMATS:
+        print("[dsq-notify] WARNING: Unsupported NOTIFY_WEBHOOK_FORMAT; using 'json'.", flush=True)
+        fmt = "json"
+
+    return {
+        "url": url,
+        "format": fmt,
+        "token": strip_header_ctl(env_secret("NOTIFY_WEBHOOK_TOKEN")),
+    }
+
+
+def http_post(url, data, headers):
+    req_headers = dict(headers)
+    req_headers.setdefault("User-Agent", "dsq-docker-wechat/1.3")
+    req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
+    try:
+        with _HTTP_OPENER.open(req, timeout=HTTP_TIMEOUT) as resp:
+            resp.read(256)
+            return resp.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        return None
+
+
+def send_bark(cfg, title, body):
+    payload = {
+        "device_key": cfg["device_key"],
+        "title": title,
+        "body": body,
+        "group": cfg["group"],
+        "level": cfg["level"],
+    }
+    if cfg["sound"]:
+        payload["sound"] = cfg["sound"]
+    if cfg["icon"]:
+        payload["icon"] = cfg["icon"]
+    if cfg["url"]:
+        payload["url"] = cfg["url"]
+
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    status = http_post(cfg["endpoint"], data, headers)
+    if status is None or status >= 400:
+        print(f"[dsq-notify] WARNING: Bark delivery failed (status={status}).", flush=True)
+
+
+def send_webhook(cfg, app_name, title, body, ts_ms):
+    fmt = cfg["format"]
+    headers = {}
+    if cfg["token"]:
+        headers["Authorization"] = f"Bearer {cfg['token']}"
+
+    if fmt == "ntfy":
+        text = f"{title}\n{body}" if body else title
+        data = text.encode("utf-8")
+        headers["Content-Type"] = "text/plain; charset=utf-8"
+        headers["Tags"] = "speech_balloon"
+    elif fmt == "wecom":
+        text = f"{title}\n{body}" if body else title
+        payload = {"msgtype": "text", "text": {"content": text}}
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    elif fmt == "feishu":
+        text = f"{title}\n{body}" if body else title
+        payload = {"msg_type": "text", "content": {"text": text}}
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    elif fmt == "dingtalk":
+        text = f"{title}\n{body}" if body else title
+        payload = {"msgtype": "text", "text": {"content": text}}
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    else:
+        payload = {
+            "app": app_name,
+            "title": title,
+            "body": body,
+            "timestamp": ts_ms,
+        }
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+
+    status = http_post(cfg["url"], data, headers)
+    if status is None or status >= 400:
+        print(f"[dsq-notify] WARNING: Webhook delivery failed (format={fmt}, status={status}).", flush=True)
+
+
+def write_browser_events(seq, events):
+    payload = {
+        "enabled": True,
+        "seq": seq,
+        "events": list(events),
+    }
+    raw = json.dumps(payload, ensure_ascii=False) + "\n"
+    try:
+        # In-place update preserves root-owned web root directory security (abc cannot create/rename files there).
+        fd = os.open(EVENTS_PATH, os.O_RDWR | os.O_NOFOLLOW)
+        with os.fdopen(fd, "r+", encoding="utf-8") as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            try:
+                f.seek(0)
+                f.write(raw)
+                f.truncate()
+                f.flush()
+            finally:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        print("[dsq-notify] WARNING: Failed to update browser notification event file.", flush=True)
+
+
+def matches_app(patterns, match_all, app_name, app_icon, desktop_entry):
+    if match_all:
+        return True
+    haystacks = [
+        str(app_name or "").lower(),
+        str(app_icon or "").lower(),
+        str(desktop_entry or "").lower(),
+    ]
+    for pat in patterns:
+        for h in haystacks:
+            if pat in h:
+                return True
+    return False
+
+
+def matches_process_binary(patterns, match_all, binary_name):
+    # Exact basename match prevents substring false positives (e.g. WeChatAppEx-real).
+    base = os.path.basename(str(binary_name or "").strip()).lower()
+    if not base:
+        return False
+    if match_all:
+        return True
+    return base in patterns
+
+
+def default_passive_title(binary_name):
+    cleaned = clean_text(binary_name, MAX_TITLE_LEN, allow_newlines=False)
+    if not cleaned or cleaned.lower() in {"wechat", "微信"}:
+        return "微信"
+    return cleaned
+
+
+def read_proc_comm(pid):
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return ""
+    if pid_int <= 0:
+        return ""
+    try:
+        with open(f"/proc/{pid_int}/comm", "r", encoding="utf-8", errors="ignore") as f:
+            comm = f.read().strip()
+            if comm:
+                return comm
+    except OSError:
+        pass
+    try:
+        return os.path.basename(os.readlink(f"/proc/{pid_int}/exe"))
+    except OSError:
+        return ""
+
+
+def parse_sink_inputs_json(raw_json):
+    try:
+        items = json.loads(raw_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(items, list):
+        return None
+    result = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_idx = item.get("index")
+        try:
+            idx = int(raw_idx)
+        except (TypeError, ValueError):
+            continue
+        props = item.get("properties")
+        if not isinstance(props, dict):
+            props = {}
+        binary = str(props.get("application.process.binary", "") or "").strip()
+        if not binary:
+            pid = props.get("application.process.id")
+            if pid is not None and str(pid).isdigit():
+                binary = read_proc_comm(pid)
+        result[idx] = {
+            "corked": bool(item.get("corked", False)),
+            "binary": binary,
+        }
+    return result
+
+
+def list_pa_sink_inputs(pa_env):
+    try:
+        proc = subprocess.run(
+            ["pactl", "--format=json", "list", "sink-inputs"],
+            env=pa_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return parse_sink_inputs_json(proc.stdout)
+
+
+class SniFlashTracker:
+    """Detects StatusNotifierItem flashing bursts without spamming on sustained ticks."""
+
+    def __init__(
+        self,
+        max_senders=MAX_SNI_SENDERS,
+        window_s=SNI_FLASH_WINDOW_S,
+        min_span_s=SNI_FLASH_MIN_SPAN_S,
+        min_ticks=SNI_FLASH_MIN_TICKS,
+        quiet_reset_s=SNI_FLASH_QUIET_RESET_S,
+    ):
+        self.max_senders = max_senders
+        self.window_s = window_s
+        self.min_span_s = min_span_s
+        self.min_ticks = min_ticks
+        self.quiet_reset_s = quiet_reset_s
+        self._state = {}
+
+    def evict(self, sender):
+        self._state.pop(sender, None)
+
+    def _get_or_create(self, sender):
+        st = self._state.get(sender)
+        if st is not None:
+            return st
+        if len(self._state) >= self.max_senders:
+            oldest = min(self._state, key=lambda k: self._state[k]["last_tick"])
+            self._state.pop(oldest, None)
+        st = {"flashing": False, "last_tick": 0.0, "ticks": collections.deque(maxlen=16)}
+        self._state[sender] = st
+        return st
+
+    def record_signal(self, sender, member, status_str, now_mono):
+        if member == "NewAttentionIcon":
+            return True
+        if member == "NewStatus" and str(status_str or "").lower() == "needsattention":
+            return True
+        if member != "NewIcon":
+            return False
+
+        st = self._get_or_create(sender)
+        if st["flashing"] and (now_mono - st["last_tick"]) >= self.quiet_reset_s:
+            st["flashing"] = False
+            st["ticks"].clear()
+        st["last_tick"] = now_mono
+
+        if st["flashing"]:
+            return False
+
+        ticks = st["ticks"]
+        ticks.append(now_mono)
+        while ticks and (now_mono - ticks[0]) > self.window_s:
+            ticks.popleft()
+
+        if len(ticks) >= self.min_ticks and (ticks[-1] - ticks[0]) >= self.min_span_s:
+            st["flashing"] = True
+            return True
+        return False
+
+
+class AudioEdgeDetector:
+    """Detects PulseAudio sink-input new / uncork rising edges."""
+
+    def __init__(self):
+        self.known = {}
+
+    def seed(self, snapshot):
+        if isinstance(snapshot, dict):
+            self.known = dict(snapshot)
+
+    def on_remove(self, idx):
+        self.known.pop(idx, None)
+
+    def on_event(self, action, idx, current_snapshot):
+        if not isinstance(current_snapshot, dict):
+            return None
+        prev = self.known.get(idx)
+        cur = current_snapshot.get(idx)
+        self.known = dict(current_snapshot)
+        if cur is None or cur.get("corked", False):
+            return None
+        is_rising = (action == "new" and prev is None) or (
+            action == "change" and (prev is None or prev.get("corked", False))
+        )
+        if not is_rising:
+            return None
+        return cur.get("binary", "")
+
+
+def main():
+    if not env_bool("NOTIFY_ENABLED", True):
+        return 0
+
+    browser_enabled = env_bool("NOTIFY_BROWSER", True) and os.path.isfile(EVENTS_PATH)
+    bark_cfg = parse_bark_config()
+    webhook_cfg = parse_webhook_config()
+
+    if not browser_enabled and not bark_cfg and not webhook_cfg:
+        print("[dsq-notify] No notification channels enabled; exiting.", flush=True)
+        return 0
+
+    # Single-instance lock
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip() or "/tmp"
+    lock_path = os.path.join(runtime_dir, "dsq-notify-bridge.lock")
+    lock_fd = None
+    try:
+        os.makedirs(runtime_dir, exist_ok=True)
+        lock_raw_fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        lock_fd = os.fdopen(lock_raw_fd, "w", encoding="utf-8")
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if lock_fd is not None:
+            lock_fd.close()
+        return 0
+    except OSError:
+        print("[dsq-notify] WARNING: Could not acquire lock file; continuing.", flush=True)
+        lock_fd = None
+
+    raw_apps = os.environ.get("NOTIFY_APPS", "wechat,微信").strip()
+    patterns = [p.strip().lower() for p in raw_apps.split(",") if p.strip()]
+    if not patterns:
+        patterns = ["wechat", "微信"]
+    match_all = "*" in patterns
+    hide_content = env_bool("NOTIFY_HIDE_CONTENT", False)
+    cooldown = env_int("NOTIFY_COOLDOWN", 2, 0, 300)
+    tray_flash_enabled = env_bool("NOTIFY_TRAY_FLASH", True)
+    audio_trigger_enabled = env_bool("NOTIFY_AUDIO_TRIGGER", True) and (shutil.which("pactl") is not None)
+
+    active_signals = ["dbus_notify"]
+    if tray_flash_enabled:
+        active_signals.append("sni_tray")
+    if audio_trigger_enabled:
+        active_signals.append("pa_audio")
+
+    print(
+        "[dsq-notify] Active channels: "
+        f"browser={str(browser_enabled).lower()} "
+        f"bark={str(bark_cfg is not None).lower()} "
+        f"webhook={str(webhook_cfg is not None).lower()} "
+        f"hide_content={str(hide_content).lower()} "
+        f"cooldown={cooldown}s "
+        f"signals={','.join(active_signals)} "
+        f"apps={','.join(patterns)}",
+        flush=True,
+    )
+
+    try:
+        bus_addr = Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, None)
+        bus = Gio.DBusConnection.new_for_address_sync(
+            bus_addr,
+            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+            | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+            None,
+            None,
+        )
+    except Exception:
+        print("[dsq-notify] ERROR: Could not connect to D-Bus session bus.", flush=True)
+        if lock_fd is not None:
+            try:
+                lock_fd.close()
+            except OSError:
+                pass
+        return 1
+
+    meta_bus = None
+    if tray_flash_enabled:
+        try:
+            # Separate non-monitor connection for GetConnectionUnixProcessID queries.
+            meta_bus = Gio.DBusConnection.new_for_address_sync(
+                bus_addr,
+                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+                | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+                None,
+                None,
+            )
+        except Exception:
+            print("[dsq-notify] WARNING: Could not open metadata D-Bus connection; disabling sni_tray.", flush=True)
+            tray_flash_enabled = False
+
+    event_q = queue.Queue(maxsize=QUEUE_MAX)
+    stop_event = threading.Event()
+    pa_proc_lock = threading.Lock()
+    pa_proc_holder = {"proc": None}
+
+    def stop_pa_proc():
+        with pa_proc_lock:
+            proc = pa_proc_holder["proc"]
+            pa_proc_holder["proc"] = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                return
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+
+    def worker():
+        seq = 0
+        events = collections.deque(maxlen=MAX_EVENTS)
+        recent = {}
+        last_rich_notify_ts = None
+        last_passive_source = None
+        last_passive_ts = 0.0
+        sender_comm_cache = {}
+        sni_tracker = SniFlashTracker()
+
+        def resolve_sender_comm(sender):
+            if not sender or meta_bus is None:
+                return ""
+            cached = sender_comm_cache.get(sender)
+            if cached is not None:
+                return cached
+            try:
+                res = meta_bus.call_sync(
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "GetConnectionUnixProcessID",
+                    GLib.Variant("(s)", (sender,)),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    500,
+                    None,
+                )
+                pid = res.unpack()[0]
+                comm = read_proc_comm(pid)
+            except Exception:
+                comm = ""
+            if len(sender_comm_cache) >= MAX_SENDER_CACHE:
+                oldest_key = next(iter(sender_comm_cache))
+                sender_comm_cache.pop(oldest_key, None)
+            sender_comm_cache[sender] = comm
+            return comm
+
+        def dispatch(app_name, title, body, now_mono):
+            nonlocal seq, recent
+            if cooldown > 0:
+                key = (title, body)
+                last_ts = recent.get(key)
+                if last_ts is not None and (now_mono - last_ts) < cooldown:
+                    return False
+                recent[key] = now_mono
+                if len(recent) > 128:
+                    cutoff = now_mono - cooldown
+                    recent = {k: v for k, v in recent.items() if v >= cutoff}
+
+            ts_ms = int(time.time() * 1000)
+            if browser_enabled:
+                seq += 1
+                events.append({
+                    "seq": seq,
+                    "app": app_name or "wechat",
+                    "title": title,
+                    "body": body,
+                    "ts": ts_ms,
+                })
+                write_browser_events(seq, events)
+
+            if bark_cfg is not None:
+                send_bark(bark_cfg, title, body)
+            if webhook_cfg is not None:
+                send_webhook(webhook_cfg, app_name or "wechat", title, body, ts_ms)
+            return True
+
+        def emit_passive(source, binary_name, now_mono):
+            nonlocal last_passive_source, last_passive_ts
+            if last_rich_notify_ts is not None and (now_mono - last_rich_notify_ts) < RICH_SUPPRESS_PASSIVE_S:
+                return
+            if (
+                last_passive_source is not None
+                and last_passive_source != source
+                and (now_mono - last_passive_ts) < max(cooldown, CROSS_PASSIVE_DEDUP_MIN_S)
+            ):
+                return
+            title = default_passive_title(binary_name)
+            body = PASSIVE_FALLBACK_BODY
+            app_name = clean_text(binary_name, MAX_APP_LEN, allow_newlines=False) or "wechat"
+            if dispatch(app_name, title, body, now_mono):
+                last_passive_source = source
+                last_passive_ts = now_mono
+
+        while not stop_event.is_set():
+            try:
+                item = event_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+
+            kind = item[0]
+            if kind == "dbus_notify":
+                _, app_name, raw_title, raw_body = item
+                app_name = clean_text(app_name, MAX_APP_LEN, allow_newlines=False) or "wechat"
+                title = clean_text(raw_title, MAX_TITLE_LEN, allow_newlines=False)
+                body = clean_text(raw_body, MAX_BODY_LEN, allow_newlines=True)
+
+                if hide_content:
+                    title = "微信"
+                    body = PASSIVE_FALLBACK_BODY
+                elif not title and not body:
+                    title = "微信"
+                    body = PASSIVE_FALLBACK_BODY
+                elif not title:
+                    title = "微信"
+
+                now_mono = time.monotonic()
+                if dispatch(app_name, title, body, now_mono):
+                    last_rich_notify_ts = now_mono
+            elif kind == "dbus_owner_gone":
+                old_owner = item[1]
+                sender_comm_cache.pop(old_owner, None)
+                sni_tracker.evict(old_owner)
+            elif kind == "sni":
+                _, sender, member, status_str, now_mono = item
+                comm = resolve_sender_comm(sender)
+                if matches_process_binary(patterns, match_all, comm):
+                    if sni_tracker.record_signal(sender, member, status_str, now_mono):
+                        emit_passive("sni", comm, now_mono)
+            elif kind == "audio":
+                _, binary_name, now_mono = item
+                if matches_process_binary(patterns, match_all, binary_name):
+                    emit_passive("audio", binary_name, now_mono)
+
+    def audio_monitor():
+        pa_env = dict(os.environ)
+        pa_env["LC_ALL"] = "C"
+        pa_env["LANG"] = "C"
+        pa_env["LANGUAGE"] = "C"
+        detector = AudioEdgeDetector()
+        backoff = 2.0
+
+        while not stop_event.is_set():
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    ["pactl", "subscribe"],
+                    env=pa_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+            except OSError:
+                if stop_event.wait(backoff):
+                    return
+                backoff = min(backoff * 1.5, 15.0)
+                continue
+
+            with pa_proc_lock:
+                if stop_event.is_set():
+                    pa_proc_holder["proc"] = None
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.0)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                    return
+                pa_proc_holder["proc"] = proc
+
+            seed_snap = list_pa_sink_inputs(pa_env)
+            if seed_snap is not None:
+                detector.seed(seed_snap)
+                backoff = 2.0
+
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if stop_event.is_set():
+                        break
+                    m = PA_EVENT_RE.match(line.strip())
+                    if not m:
+                        continue
+                    action, idx_str = m.group(1), m.group(2)
+                    idx = int(idx_str)
+                    if action == "remove":
+                        detector.on_remove(idx)
+                        continue
+                    current = list_pa_sink_inputs(pa_env)
+                    if current is None:
+                        continue
+                    binary_name = detector.on_event(action, idx, current)
+                    if binary_name and matches_process_binary(patterns, match_all, binary_name):
+                        try:
+                            event_q.put_nowait(("audio", binary_name, time.monotonic()))
+                        except queue.Full:
+                            pass
+            except Exception:
+                pass
+            finally:
+                with pa_proc_lock:
+                    if pa_proc_holder["proc"] is proc:
+                        pa_proc_holder["proc"] = None
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.0)
+                    except (OSError, subprocess.TimeoutExpired):
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+
+            if stop_event.is_set():
+                return
+            if stop_event.wait(backoff):
+                return
+            backoff = min(backoff * 1.5, 15.0)
+
+    worker_thread = threading.Thread(target=worker, name="dsq-notify-worker", daemon=True)
+    worker_thread.start()
+
+    audio_thread = None
+    if audio_trigger_enabled:
+        audio_thread = threading.Thread(target=audio_monitor, name="dsq-notify-audio", daemon=True)
+        audio_thread.start()
+
+    loop = GLib.MainLoop()
+    monitoring = False
+
+    def on_msg(conn, msg, incoming):
+        nonlocal monitoring
+        if not monitoring:
+            # Must allow BecomeMonitor's own METHOD_RETURN through before dropping messages.
+            return msg
+        if incoming:
+            msg_type = msg.get_message_type()
+            iface = msg.get_interface()
+            member = msg.get_member()
+            if (
+                msg_type == Gio.DBusMessageType.METHOD_CALL
+                and iface == "org.freedesktop.Notifications"
+                and member == "Notify"
+            ):
+                try:
+                    body_var = msg.get_body()
+                    if body_var is not None:
+                        vals = body_var.unpack()
+                        if len(vals) >= 7:
+                            app_name = vals[0]
+                            app_icon = vals[2]
+                            summary = vals[3]
+                            body_text = vals[4]
+                            hints = vals[6] if isinstance(vals[6], dict) else {}
+                            desktop_entry = hints.get("desktop-entry", "")
+                            if matches_app(patterns, match_all, app_name, app_icon, desktop_entry):
+                                try:
+                                    event_q.put_nowait(("dbus_notify", str(app_name or ""), summary, body_text))
+                                except queue.Full:
+                                    pass
+                except Exception:
+                    pass
+            elif (
+                tray_flash_enabled
+                and msg_type == Gio.DBusMessageType.SIGNAL
+                and iface == "org.kde.StatusNotifierItem"
+                and member in {"NewIcon", "NewAttentionIcon", "NewStatus"}
+            ):
+                try:
+                    sender = msg.get_sender() or ""
+                    status_str = ""
+                    if member == "NewStatus":
+                        body_var = msg.get_body()
+                        if body_var is not None:
+                            vals = body_var.unpack()
+                            if vals:
+                                status_str = str(vals[0] or "")
+                    if sender:
+                        try:
+                            event_q.put_nowait(("sni", sender, member, status_str, time.monotonic()))
+                        except queue.Full:
+                            pass
+                except Exception:
+                    pass
+            elif (
+                tray_flash_enabled
+                and msg_type == Gio.DBusMessageType.SIGNAL
+                and iface == "org.freedesktop.DBus"
+                and member == "NameOwnerChanged"
+            ):
+                try:
+                    body_var = msg.get_body()
+                    if body_var is not None:
+                        vals = body_var.unpack()
+                        if len(vals) >= 3:
+                            old_owner = vals[1]
+                            new_owner = vals[2]
+                            if isinstance(old_owner, str) and old_owner.startswith(":") and new_owner == "":
+                                try:
+                                    event_q.put_nowait(("dbus_owner_gone", old_owner))
+                                except queue.Full:
+                                    pass
+                except Exception:
+                    pass
+        # Monitor connections must never send replies or pass incoming messages onward.
+        return None
+
+    match_rules = [
+        "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
+    ]
+    if tray_flash_enabled:
+        match_rules.append("type='signal',interface='org.kde.StatusNotifierItem'")
+        match_rules.append(
+            "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'"
+        )
+
+    bus.add_filter(on_msg)
+    try:
+        bus.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.Monitoring",
+            "BecomeMonitor",
+            GLib.Variant("(asu)", (match_rules, 0)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            -1,
+            None,
+        )
+        monitoring = True
+    except Exception:
+        print("[dsq-notify] ERROR: Failed to call BecomeMonitor on session bus.", flush=True)
+        stop_event.set()
+        stop_pa_proc()
+        try:
+            event_q.put_nowait(None)
+        except queue.Full:
+            pass
+        worker_thread.join(timeout=2)
+        if audio_thread is not None:
+            audio_thread.join(timeout=2)
+        if lock_fd is not None:
+            try:
+                lock_fd.close()
+            except OSError:
+                pass
+        return 1
+
+    def handle_stop(signum, frame):
+        stop_event.set()
+        stop_pa_proc()
+        GLib.idle_add(loop.quit)
+
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
+
+    try:
+        loop.run()
+    finally:
+        stop_event.set()
+        stop_pa_proc()
+        try:
+            event_q.put_nowait(None)
+        except queue.Full:
+            pass
+        worker_thread.join(timeout=2)
+        if audio_thread is not None:
+            audio_thread.join(timeout=2)
+        if meta_bus is not None:
+            try:
+                meta_bus.close_sync(None)
+            except Exception:
+                pass
+        try:
+            bus.close_sync(None)
+        except Exception:
+            pass
+        if lock_fd is not None:
+            try:
+                lock_fd.close()
+            except OSError:
+                pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

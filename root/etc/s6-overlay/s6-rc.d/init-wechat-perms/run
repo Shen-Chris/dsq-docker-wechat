@@ -1,0 +1,350 @@
+#!/usr/bin/with-contenv bash
+
+# ==========================================================
+# Part A: Custom sudo password support for user `abc`
+# Priority: DISABLE_SUDO=true > SUDO_PASSWORD_FILE > SUDO_PASSWORD > SUDO_PASSWORD_HASH
+# Note: Never log or echo password values; scrub them from s6 env afterward.
+# ==========================================================
+SUDOERS_OVERRIDE="/etc/sudoers.d/99-abc-passwd"
+
+scrub_sudo_env() {
+  rm -f \
+    /run/s6/container_environment/SUDO_PASSWORD \
+    /run/s6/container_environment/SUDO_PASSWORD_HASH
+}
+
+apply_sudo_passwd_override() {
+  printf 'abc ALL=(ALL:ALL) PASSWD: ALL\n' > "${SUDOERS_OVERRIDE}"
+  chown root:root "${SUDOERS_OVERRIDE}"
+  chmod 0440 "${SUDOERS_OVERRIDE}"
+  if ! visudo -cf "${SUDOERS_OVERRIDE}" >/dev/null 2>&1; then
+    echo "[init-wechat-perms] ERROR: visudo validation failed for ${SUDOERS_OVERRIDE}, removing."
+    rm -f "${SUDOERS_OVERRIDE}"
+    return 1
+  fi
+  return 0
+}
+
+if [[ "${DISABLE_SUDO,,}" == "true" || "${HARDEN_DESKTOP,,}" == "true" ]]; then
+  rm -f "${SUDOERS_OVERRIDE}"
+  scrub_sudo_env
+else
+  sudo_mode=""
+  sudo_val=""
+
+  if [[ -n "${SUDO_PASSWORD_FILE}" ]]; then
+    if [[ -r "${SUDO_PASSWORD_FILE}" ]]; then
+      sudo_val="$(cat "${SUDO_PASSWORD_FILE}")"
+      sudo_val="${sudo_val%$'\n'}"
+      sudo_val="${sudo_val%$'\r'}"
+      if [[ -n "${sudo_val}" ]]; then
+        sudo_mode="plain"
+      else
+        echo "[init-wechat-perms] WARNING: SUDO_PASSWORD_FILE (${SUDO_PASSWORD_FILE}) is empty."
+      fi
+    else
+      echo "[init-wechat-perms] WARNING: SUDO_PASSWORD_FILE (${SUDO_PASSWORD_FILE}) is not readable."
+    fi
+  elif [[ -n "${SUDO_PASSWORD}" ]]; then
+    sudo_mode="plain"
+    sudo_val="${SUDO_PASSWORD}"
+  elif [[ -n "${SUDO_PASSWORD_HASH}" ]]; then
+    sudo_mode="hash"
+    sudo_val="${SUDO_PASSWORD_HASH}"
+  fi
+
+  if [[ "${sudo_mode}" == "plain" ]]; then
+    if printf 'abc:%s\n' "${sudo_val}" | chpasswd; then
+      if apply_sudo_passwd_override; then
+        echo "[init-wechat-perms] Configured custom sudo password for user abc."
+      fi
+    else
+      echo "[init-wechat-perms] ERROR: Failed to set custom sudo password for user abc."
+    fi
+    scrub_sudo_env
+    unset sudo_val
+  elif [[ "${sudo_mode}" == "hash" ]]; then
+    if printf 'abc:%s\n' "${sudo_val}" | chpasswd -e; then
+      if apply_sudo_passwd_override; then
+        echo "[init-wechat-perms] Configured custom sudo password hash for user abc."
+      fi
+    else
+      echo "[init-wechat-perms] ERROR: Failed to set custom sudo password hash for user abc."
+    fi
+    scrub_sudo_env
+    unset sudo_val
+  else
+    # No custom sudo password provided; preserve default passwordless sudo behavior
+    rm -f "${SUDOERS_OVERRIDE}"
+  fi
+fi
+
+# ==========================================================
+# Part A2: Ensure Basic Auth is enforced when using SELKIES_BASIC_AUTH_PASSWORD_FILE / SELKIES_BASIC_AUTH_PASSWORD
+# Upstream svc-selkies only auto-enables basic auth when PASSWORD is set, while base ENV sets SELKIES_ENABLE_BASIC_AUTH=false.
+# ==========================================================
+if [[ -n "${SELKIES_BASIC_AUTH_PASSWORD_FILE:-}" || -n "${SELKIES_BASIC_AUTH_PASSWORD:-}" ]]; then
+  if [[ -n "${SELKIES_BASIC_AUTH_PASSWORD_FILE:-}" ]] && ! s6-setuidgid abc test -r "${SELKIES_BASIC_AUTH_PASSWORD_FILE}" 2>/dev/null; then
+    echo "[init-wechat-perms] WARNING: SELKIES_BASIC_AUTH_PASSWORD_FILE (${SELKIES_BASIC_AUTH_PASSWORD_FILE}) is not readable by user abc (PUID=${PUID:-1000}); Selkies will fail closed and refuse to start until readable."
+  fi
+  printf 'true' > /run/s6/container_environment/SELKIES_ENABLE_BASIC_AUTH
+  if [[ -z "${SELKIES_BASIC_AUTH_USER:-}" ]]; then
+    printf '%s' "${CUSTOM_USER:-abc}" > /run/s6/container_environment/SELKIES_BASIC_AUTH_USER
+  fi
+  echo "[init-wechat-perms] Enabled Selkies Basic Auth from SELKIES_BASIC_AUTH_PASSWORD_FILE/SELKIES_BASIC_AUTH_PASSWORD."
+fi
+
+# ==========================================================
+# Part B: Safe, fast, symlink-proof ownership repair
+# ==========================================================
+SMALL_CONFIG_DIRS=(
+  "/config/.xwechat"
+  "/config/.config/fcitx5"
+  "/config/.local/share/fcitx5"
+)
+
+LARGE_DATA_DIRS=(
+  "/config/文档"
+  "/config/文档/xwechat_files"
+  "/config/xwechat_files"
+  "/config/下载"
+  "/config/Downloads"
+  "/wechat_data"
+  "/wechat_files"
+)
+
+for dir in "${SMALL_CONFIG_DIRS[@]}"; do
+  if [ -e "${dir}" ] && [ ! -L "${dir}" ]; then
+    owner="$(stat -c '%u:%g' "${dir}" 2>/dev/null || true)"
+    need_fix=""
+    if [ "${owner}" = "0:0" ] || ! s6-setuidgid abc test -w "${dir}" 2>/dev/null; then
+      need_fix="top-level ${owner}"
+    elif [ -n "$(find "${dir}" -maxdepth 3 ! -type l \( ! -user abc -o ! -group abc \) -print -quit 2>/dev/null)" ]; then
+      need_fix="nested mismatched owner"
+    fi
+    if [ -n "${need_fix}" ]; then
+      echo "[init-wechat-perms] Adjusting ownership of ${dir} (${need_fix}) for abc..."
+      chown -Rh abc:abc "${dir}" || true
+    fi
+  fi
+done
+
+for dir in "${LARGE_DATA_DIRS[@]}"; do
+  if [ -e "${dir}" ] && [ ! -L "${dir}" ]; then
+    if [[ "${FIX_PERMS,,}" == "all" ]]; then
+      echo "[init-wechat-perms] FIX_PERMS=all: recursively adjusting ownership of ${dir} for abc..."
+      chown -Rh abc:abc "${dir}" || true
+    else
+      owner="$(stat -c '%u:%g' "${dir}" 2>/dev/null || true)"
+      if [ "${owner}" = "0:0" ] || ! s6-setuidgid abc test -w "${dir}" 2>/dev/null; then
+        echo "[init-wechat-perms] Adjusting top-level ownership of ${dir} (was ${owner}) for abc..."
+        chown -h abc:abc "${dir}" || true
+        find "${dir}" -maxdepth 2 ! -type l -user 0 -exec chown -h abc:abc {} + 2>/dev/null || true
+      fi
+    fi
+  fi
+done
+
+# Non-destructive warning for dangling symlinks left behind by legacy v1.1/v1.2 entrypoint.sh
+for legacy_link in "/config/.xwechat/All Users" "/config/.xwechat/xwechat_files"; do
+  if [ -L "${legacy_link}" ] && [ ! -e "${legacy_link}" ]; then
+    target="$(readlink "${legacy_link}" 2>/dev/null || true)"
+    echo "[init-wechat-perms] WARNING: Detected dangling legacy symlink '${legacy_link}' -> '${target}' (left by v1.1/v1.2 entrypoint.sh). Remove it or mount the target path if migrating."
+  fi
+done
+
+# ==========================================================
+# Part C: Selkies Web Client Extensions (DISPLAY_PRESETS & Browser Notification Events)
+# ==========================================================
+WEB_ROOT_DIR="/usr/share/selkies/web"
+PRESETS_JSON="${WEB_ROOT_DIR}/dsq-presets.json"
+NOTIFY_EVENTS_JSON="${WEB_ROOT_DIR}/dsq-notify-events.json"
+
+presets_enabled="true"
+if [[ "${DISPLAY_PRESETS,,}" == "false" || "${DISPLAY_PRESETS,,}" == "off" || "${DISPLAY_PRESETS,,}" == "none" ]]; then
+  presets_enabled="false"
+fi
+
+browser_notify_enabled="true"
+if [[ "${NOTIFY_ENABLED,,}" == "false" || "${NOTIFY_ENABLED,,}" == "0" || "${NOTIFY_ENABLED,,}" == "off" || "${NOTIFY_ENABLED,,}" == "no" || "${NOTIFY_ENABLED,,}" == "none" ]]; then
+  browser_notify_enabled="false"
+elif [[ "${NOTIFY_BROWSER,,}" == "false" || "${NOTIFY_BROWSER,,}" == "0" || "${NOTIFY_BROWSER,,}" == "off" || "${NOTIFY_BROWSER,,}" == "no" || "${NOTIFY_BROWSER,,}" == "none" ]]; then
+  browser_notify_enabled="false"
+fi
+
+if [ ! -f "${WEB_ROOT_DIR}/index.html" ]; then
+  echo "[init-wechat-perms] INFO: ${WEB_ROOT_DIR}/index.html not found; falling back to built-in Selkies web client."
+else
+  # Initialize browser notification event file (root-owned parent dir prevents abc from creating/renaming files).
+  rm -f "${NOTIFY_EVENTS_JSON}"
+  if [[ "${browser_notify_enabled}" == "true" ]]; then
+    printf '{"enabled":true,"seq":0,"events":[]}\n' > "${NOTIFY_EVENTS_JSON}"
+    chown abc:abc "${NOTIFY_EVENTS_JSON}"
+    chmod 0644 "${NOTIFY_EVENTS_JSON}"
+  else
+    printf '{"enabled":false,"seq":0,"events":[]}\n' > "${NOTIFY_EVENTS_JSON}"
+    chown root:root "${NOTIFY_EVENTS_JSON}"
+    chmod 0644 "${NOTIFY_EVENTS_JSON}"
+  fi
+
+  if ! grep -q "dsq-presets.js" "${WEB_ROOT_DIR}/index.html"; then
+    presets_enabled="false"
+  fi
+  if [[ "${presets_enabled}" == "false" ]]; then
+    printf '{"enabled":false,"presets":[]}\n' > "${PRESETS_JSON}"
+    chmod 0644 "${PRESETS_JSON}"
+    echo "[init-wechat-perms] DISPLAY_PRESETS disabled."
+  else
+    python3 - "${PRESETS_JSON}" <<'PY'
+import json
+import os
+import re
+import sys
+
+out_path = sys.argv[1]
+raw = os.environ.get("DISPLAY_PRESETS", "").strip()
+allowed_dpi = {96, 120, 144, 168, 192, 216, 240, 264, 288}
+
+defaults = [
+    {
+        "id": "pc-auto",
+        "label": "PC 自适应",
+        "desc": "跟随窗口",
+        "mode": "auto",
+        "dpi": 96,
+        "cssScaling": False,
+        "scaleLocally": True,
+    },
+    {
+        "id": "pad-wide",
+        "label": "手机/Pad 宽屏",
+        "desc": "1366×768",
+        "mode": "manual",
+        "width": 1366,
+        "height": 768,
+        "dpi": 96,
+        "cssScaling": False,
+        "scaleLocally": True,
+    },
+    {
+        "id": "small-wechat",
+        "label": "小屏微信预览",
+        "desc": "1024×640",
+        "mode": "manual",
+        "width": 1024,
+        "height": 640,
+        "dpi": 96,
+        "cssScaling": False,
+        "scaleLocally": True,
+    },
+    {
+        "id": "large-screen",
+        "label": "大屏幕",
+        "desc": "1920×1080",
+        "mode": "manual",
+        "width": 1920,
+        "height": 1080,
+        "dpi": 96,
+        "cssScaling": False,
+        "scaleLocally": True,
+    },
+]
+
+def parse_presets(spec):
+    items = []
+    for idx, entry in enumerate(spec.split(",")):
+        entry = entry.strip()
+        if not entry:
+            continue
+        parts = [p.strip() for p in entry.split(":")]
+        if len(parts) < 2:
+            print(f"[init-wechat-perms] WARNING: Ignoring malformed DISPLAY_PRESETS entry: {entry!r}", file=sys.stderr)
+            continue
+        label, target = parts[0], parts[1].lower()
+        if not label:
+            print(f"[init-wechat-perms] WARNING: Ignoring DISPLAY_PRESETS entry with empty label: {entry!r}", file=sys.stderr)
+            continue
+
+        dpi = 96
+        if len(parts) >= 3 and parts[2]:
+            try:
+                cand_dpi = int(parts[2])
+            except ValueError:
+                print(f"[init-wechat-perms] WARNING: Invalid DPI in DISPLAY_PRESETS entry {entry!r}; using 96.", file=sys.stderr)
+                cand_dpi = 96
+            if cand_dpi in allowed_dpi:
+                dpi = cand_dpi
+            else:
+                print(f"[init-wechat-perms] WARNING: Unsupported DPI {cand_dpi} in {entry!r}; using 96.", file=sys.stderr)
+
+        if target == "auto":
+            items.append({
+                "id": f"custom-{idx}-auto",
+                "label": label,
+                "desc": "跟随窗口",
+                "mode": "auto",
+                "dpi": dpi,
+                "cssScaling": False,
+                "scaleLocally": True,
+            })
+            continue
+
+        m = re.fullmatch(r"(\d+)\s*[x×]\s*(\d+)", target)
+        if not m:
+            print(f"[init-wechat-perms] WARNING: Invalid resolution in DISPLAY_PRESETS entry: {entry!r}", file=sys.stderr)
+            continue
+        w = int(m.group(1))
+        h = int(m.group(2))
+        if not (320 <= w <= 4096 and 320 <= h <= 4096):
+            print(f"[init-wechat-perms] WARNING: Resolution out of range (320..4096) in {entry!r}", file=sys.stderr)
+            continue
+        w -= w % 2
+        h -= h % 2
+
+        scale_locally = True
+        if len(parts) >= 4 and parts[3]:
+            mode_flag = parts[3].lower()
+            if mode_flag == "exact":
+                scale_locally = False
+            elif mode_flag != "scale":
+                print(f"[init-wechat-perms] WARNING: Unknown scale flag {parts[3]!r} in {entry!r}; using 'scale'.", file=sys.stderr)
+
+        items.append({
+            "id": f"custom-{idx}-{w}x{h}",
+            "label": label,
+            "desc": f"{w}×{h}",
+            "mode": "manual",
+            "width": w,
+            "height": h,
+            "dpi": dpi,
+            "cssScaling": False,
+            "scaleLocally": scale_locally,
+        })
+    return items
+
+presets = parse_presets(raw) if raw else defaults
+if raw and not presets:
+    print("[init-wechat-perms] WARNING: No valid DISPLAY_PRESETS entries; falling back to defaults.", file=sys.stderr)
+    presets = defaults
+
+payload = {"enabled": True, "presets": presets}
+tmp_path = out_path + ".tmp"
+with open(tmp_path, "w", encoding="utf-8") as f:
+    json.dump(payload, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+os.chmod(tmp_path, 0o644)
+os.replace(tmp_path, out_path)
+print(f"[init-wechat-perms] Wrote {len(presets)} display preset(s) to {out_path}.")
+PY
+  fi
+
+  if [[ "${presets_enabled}" == "true" || "${browser_notify_enabled}" == "true" ]]; then
+    if [ -z "${SELKIES_WEB_ROOT:-}" ]; then
+      printf '%s' "${WEB_ROOT_DIR}" > /run/s6/container_environment/SELKIES_WEB_ROOT
+      echo "[init-wechat-perms] Enabled SELKIES_WEB_ROOT=${WEB_ROOT_DIR} (presets=${presets_enabled}, browser_notify=${browser_notify_enabled})."
+    fi
+  else
+    echo "[init-wechat-perms] Both DISPLAY_PRESETS and browser notifications disabled; using built-in Selkies web client."
+  fi
+fi
+

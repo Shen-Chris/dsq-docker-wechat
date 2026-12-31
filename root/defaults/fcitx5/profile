@@ -1,28 +1,22 @@
 [Groups/0]
 # Group Name
-Name=默认
+Name=Default
 # Layout
-Default Layout=cn
+Default Layout=us
 # Default Input Method
-DefaultIM=keyboard-cn
+DefaultIM=rime
 
 [Groups/0/Items/0]
-# Name
-Name=pinyin
-# Layout
-Layout=
-
-[Groups/0/Items/1]
-# Name
-Name=keyboard-cn
-# Layout
-Layout=
-
-[Groups/0/Items/2]
 # Name
 Name=keyboard-us
 # Layout
 Layout=
 
+[Groups/0/Items/1]
+# Name
+Name=rime
+# Layout
+Layout=
+
 [GroupOrder]
-0=默认
+0=Default
