@@ -137,3 +137,164 @@ for legacy_link in "/config/.xwechat/All Users" "/config/.xwechat/xwechat_files"
     echo "[init-wechat-perms] WARNING: Detected dangling legacy symlink '${legacy_link}' -> '${target}' (left by v1.1/v1.2 entrypoint.sh). Remove it or mount the target path if migrating."
   fi
 done
+
+# ==========================================================
+# Part C: Selkies Web Client Preset Generation (DISPLAY_PRESETS & SELKIES_WEB_ROOT)
+# ==========================================================
+WEB_ROOT_DIR="/usr/share/selkies/web"
+PRESETS_JSON="${WEB_ROOT_DIR}/dsq-presets.json"
+
+if [ ! -f "${WEB_ROOT_DIR}/index.html" ] || ! grep -q "dsq-presets.js" "${WEB_ROOT_DIR}/index.html"; then
+  echo "[init-wechat-perms] INFO: ${WEB_ROOT_DIR}/index.html not found; falling back to built-in Selkies web client."
+elif [[ "${DISPLAY_PRESETS,,}" == "false" || "${DISPLAY_PRESETS,,}" == "off" || "${DISPLAY_PRESETS,,}" == "none" ]]; then
+  printf '{"enabled":false,"presets":[]}\n' > "${PRESETS_JSON}"
+  chmod 0644 "${PRESETS_JSON}"
+  echo "[init-wechat-perms] DISPLAY_PRESETS disabled; using built-in Selkies web client."
+else
+  python3 - "${PRESETS_JSON}" <<'PY'
+import json
+import os
+import re
+import sys
+
+out_path = sys.argv[1]
+raw = os.environ.get("DISPLAY_PRESETS", "").strip()
+allowed_dpi = {96, 120, 144, 168, 192, 216, 240, 264, 288}
+
+defaults = [
+    {
+        "id": "pc-auto",
+        "label": "PC 自适应",
+        "desc": "跟随窗口",
+        "mode": "auto",
+        "dpi": 96,
+        "cssScaling": False,
+        "scaleLocally": True,
+    },
+    {
+        "id": "pad-wide",
+        "label": "手机/Pad 宽屏",
+        "desc": "1366×768",
+        "mode": "manual",
+        "width": 1366,
+        "height": 768,
+        "dpi": 96,
+        "cssScaling": False,
+        "scaleLocally": True,
+    },
+    {
+        "id": "small-wechat",
+        "label": "小屏微信预览",
+        "desc": "1024×640",
+        "mode": "manual",
+        "width": 1024,
+        "height": 640,
+        "dpi": 96,
+        "cssScaling": False,
+        "scaleLocally": True,
+    },
+    {
+        "id": "large-screen",
+        "label": "大屏幕",
+        "desc": "1920×1080",
+        "mode": "manual",
+        "width": 1920,
+        "height": 1080,
+        "dpi": 96,
+        "cssScaling": False,
+        "scaleLocally": True,
+    },
+]
+
+def parse_presets(spec):
+    items = []
+    for idx, entry in enumerate(spec.split(",")):
+        entry = entry.strip()
+        if not entry:
+            continue
+        parts = [p.strip() for p in entry.split(":")]
+        if len(parts) < 2:
+            print(f"[init-wechat-perms] WARNING: Ignoring malformed DISPLAY_PRESETS entry: {entry!r}", file=sys.stderr)
+            continue
+        label, target = parts[0], parts[1].lower()
+        if not label:
+            print(f"[init-wechat-perms] WARNING: Ignoring DISPLAY_PRESETS entry with empty label: {entry!r}", file=sys.stderr)
+            continue
+
+        dpi = 96
+        if len(parts) >= 3 and parts[2]:
+            try:
+                cand_dpi = int(parts[2])
+            except ValueError:
+                print(f"[init-wechat-perms] WARNING: Invalid DPI in DISPLAY_PRESETS entry {entry!r}; using 96.", file=sys.stderr)
+                cand_dpi = 96
+            if cand_dpi in allowed_dpi:
+                dpi = cand_dpi
+            else:
+                print(f"[init-wechat-perms] WARNING: Unsupported DPI {cand_dpi} in {entry!r}; using 96.", file=sys.stderr)
+
+        if target == "auto":
+            items.append({
+                "id": f"custom-{idx}-auto",
+                "label": label,
+                "desc": "跟随窗口",
+                "mode": "auto",
+                "dpi": dpi,
+                "cssScaling": False,
+                "scaleLocally": True,
+            })
+            continue
+
+        m = re.fullmatch(r"(\d+)\s*[x×]\s*(\d+)", target)
+        if not m:
+            print(f"[init-wechat-perms] WARNING: Invalid resolution in DISPLAY_PRESETS entry: {entry!r}", file=sys.stderr)
+            continue
+        w = int(m.group(1))
+        h = int(m.group(2))
+        if not (320 <= w <= 4096 and 320 <= h <= 4096):
+            print(f"[init-wechat-perms] WARNING: Resolution out of range (320..4096) in {entry!r}", file=sys.stderr)
+            continue
+        w -= w % 2
+        h -= h % 2
+
+        scale_locally = True
+        if len(parts) >= 4 and parts[3]:
+            mode_flag = parts[3].lower()
+            if mode_flag == "exact":
+                scale_locally = False
+            elif mode_flag != "scale":
+                print(f"[init-wechat-perms] WARNING: Unknown scale flag {parts[3]!r} in {entry!r}; using 'scale'.", file=sys.stderr)
+
+        items.append({
+            "id": f"custom-{idx}-{w}x{h}",
+            "label": label,
+            "desc": f"{w}×{h}",
+            "mode": "manual",
+            "width": w,
+            "height": h,
+            "dpi": dpi,
+            "cssScaling": False,
+            "scaleLocally": scale_locally,
+        })
+    return items
+
+presets = parse_presets(raw) if raw else defaults
+if raw and not presets:
+    print("[init-wechat-perms] WARNING: No valid DISPLAY_PRESETS entries; falling back to defaults.", file=sys.stderr)
+    presets = defaults
+
+payload = {"enabled": True, "presets": presets}
+tmp_path = out_path + ".tmp"
+with open(tmp_path, "w", encoding="utf-8") as f:
+    json.dump(payload, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+os.chmod(tmp_path, 0o644)
+os.replace(tmp_path, out_path)
+print(f"[init-wechat-perms] Wrote {len(presets)} display preset(s) to {out_path}.")
+PY
+  if [ -z "${SELKIES_WEB_ROOT:-}" ]; then
+    printf '%s' "${WEB_ROOT_DIR}" > /run/s6/container_environment/SELKIES_WEB_ROOT
+    echo "[init-wechat-perms] Enabled SELKIES_WEB_ROOT=${WEB_ROOT_DIR} for console display presets."
+  fi
+fi
+

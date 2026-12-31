@@ -11,7 +11,9 @@ ARG USE_CN_MIRROR="false"
 
 # ----------------------------------
 LABEL org.opencontainers.image.description="dsq-docker-wechat v1.3 版本更新\n\
-- 迁移至 LinuxServer Selkies + XFCE4（浏览器/Nginx HTTPS 原生双向音频与麦克风、UTF-8 中文与图片剪贴板）\n\
+- 迁移至 LinuxServer Selkies + XFCE4（默认开启双向音频与按需麦克风、UTF-8 中文与图片剪贴板）\n\
+- 默认顶部悬浮工具栏与控制台一键屏幕适配预设按钮（PC 自适应 / 手机Pad 宽屏 / 小屏微信预览 / 大屏幕，支持 DISPLAY_PRESETS 自定义）\n\
+- 优化默认光标尺寸与安全 DPI 范围，支持 DISPLAY_PRESET=pad 大图标大顶栏外观预设\n\
 - 预装并预编译雾凇拼音（Fcitx5 + Rime-ice，锁定 commit 避免供应链漂移），启动即用\n\
 - 支持 SUDO_PASSWORD / SUDO_PASSWORD_FILE / SUDO_PASSWORD_HASH 自定义 sudo 密码\n\
 - 采用 PUID/PGID 与防符号链接的 s6 启动权限修复，兼容 /config 及子目录直接挂载\n\
@@ -20,6 +22,12 @@ LABEL org.opencontainers.image.description="dsq-docker-wechat v1.3 版本更新\
 
 ENV TITLE="dsq-docker-wechat" \
     PIXELFLUX_WAYLAND="false" \
+    SELKIES_MICROPHONE_ENABLED="true" \
+    SELKIES_MICROPHONE_ON_START="demand" \
+    SELKIES_UI_LAYOUT="wish,default,edge" \
+    SELKIES_CURSOR_SIZE="20" \
+    SELKIES_USE_BROWSER_CURSORS="false" \
+    SELKIES_SCALING_DPI="96,120,144" \
     LC_ALL="zh_CN.UTF-8" \
     LANG="zh_CN.UTF-8" \
     LANGUAGE="zh_CN:zh" \
@@ -80,9 +88,13 @@ RUN if [ -f /etc/apt/sources.list ]; then \
     if [ -f /usr/share/applications/wechat.desktop ]; then \
       sed -i 's#^Exec=.*#Exec=/usr/local/bin/wechat-launch %U#' /usr/share/applications/wechat.desktop; \
     fi && \
-    # 替换 Selkies 网页标题栏/标签页图标为微信图标
+    # 替换 Selkies 网页标题栏/标签页与 PWA 图标为微信图标
     if [ -f /usr/share/icons/hicolor/256x256/apps/wechat.png ]; then \
       cp /usr/share/icons/hicolor/256x256/apps/wechat.png /usr/share/selkies/www/icon.png; \
+      if [ -d /usr/share/selkies/web ]; then \
+        cp /usr/share/icons/hicolor/256x256/apps/wechat.png /usr/share/selkies/web/icon.png; \
+        cp /usr/share/icons/hicolor/256x256/apps/wechat.png /usr/share/selkies/web/icon-512.png; \
+      fi; \
     fi && \
     # 清理缓存
     apt-get clean && rm -rf /var/lib/apt/lists/* /var/tmp/* /tmp/*
@@ -116,7 +128,13 @@ COPY root/ /
 RUN chmod +x \
       /defaults/startwm.sh \
       /usr/local/bin/wechat-launch \
-      /etc/s6-overlay/s6-rc.d/init-wechat-perms/run
+      /etc/s6-overlay/s6-rc.d/init-wechat-perms/run && \
+    if [ -f /usr/share/selkies/web/dsq-presets.js ]; then \
+      chmod a+r /usr/share/selkies/web/dsq-presets.js; \
+    fi && \
+    if [ -f /usr/share/selkies/web/index.html ] && ! grep -q "dsq-presets.js" /usr/share/selkies/web/index.html; then \
+      sed -i 's#</body>#<script defer src="./dsq-presets.js"></script></body>#' /usr/share/selkies/web/index.html; \
+    fi
 
 # 3000: HTTP (供 Nginx 反向代理), 3001: HTTPS (自签名直连)
 EXPOSE 3000 3001

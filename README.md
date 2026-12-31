@@ -8,13 +8,14 @@ v1.3 基于 [LinuxServer Selkies (`ghcr.io/linuxserver/webtop:debian-xfce`)](htt
 
 | 此前问题 | v1.3 解决方案 |
 | --- | --- |
-| **1. 声音无法输出 / 无法使用麦克风** | 由 Selkies 内置 `pcmflux` + PulseAudio 接管，经 WebSocket 原生提供**浏览器双向音频（扬声器输出 + 麦克风输入）**。不再使用 `module-null-sink` 空虚拟声卡。 |
-| **2. RealVNC 客户端中文复制粘贴乱码** | 弃用协议受限的 TigerVNC / 5901 端口，改用 Selkies Web 客户端，原生支持 **UTF-8 中文与图片双向剪贴板**，并支持浏览器侧输入法。 |
-| **3. 雾凇拼音每次重启都要手动初始化并调优先级** | 构建阶段锁定 `rime-ice` 具体 commit 并用 `rime_deployer --build` **预编译词库**到 `/defaults/rime-ice/build`；写入匹配的 `user.yaml` / `installation.yaml` 避免首次启动重复编译；预置 `fcitx5/profile`（`DefaultIM=rime`）与 `config`；首次启动 `cp -a` 初始化到 `/config/.local/share/fcitx5/rime`，重启容器不丢失词库与配置。 |
-| **4. 直接映射微信目录导致 `root` 权限冲突（Issue #4 / #7）** | 遵循 LinuxServer `PUID`/`PGID` 规范（不再在 Compose 中写死 `user: "1000:1000"`）；新增防符号链接的 `init-wechat-perms` 服务，按需修正核心配置及挂载目录属主（大目录默认只修顶层，可通过 `FIX_PERMS=all` 全量修复），并检测提示旧版残留悬空软链。 |
-| **5. 安全加固 & 自定义 `sudo` 密码** | 支持 `SUDO_PASSWORD` / `SUDO_PASSWORD_FILE` / `SUDO_PASSWORD_HASH` 为 `abc` 设置自定义 `sudo` 密码（启动后立即从 s6 环境变量清除），也支持 `DISABLE_SUDO=true` 完全禁用 `sudo`；默认仅监听 `127.0.0.1:3000` 供本机 Nginx HTTPS 反代，并支持 `SELKIES_ALLOWED_ORIGINS` 防跨站 WebSocket 劫持。 |
+| **1. 声音无法输出 / 无法使用麦克风** | 由 Selkies 内置 `pcmflux` + PulseAudio 接管，经 WebSocket 原生提供**浏览器双向音频（扬声器输出 + 按需麦克风输入）**。镜像已默认开启 `SELKIES_MICROPHONE_ENABLED=true` 与 `SELKIES_MICROPHONE_ON_START=demand`，不再使用 `module-null-sink` 空虚拟声卡。 |
+| **2. RealVNC 客户端中文复制粘贴乱码** | 弃用协议受限的 TigerVNC / 5901 端口，改用 Selkies Web 客户端，原生支持 **UTF-8 中文与图片双向剪贴板**，并支持浏览器侧输入法与手机虚拟键盘。 |
+| **3. 多端显示适配与控制面板体验** | 默认顶部悬浮工具栏（`SELKIES_UI_LAYOUT=wish,default,edge`），内置**一键屏幕适配预设按钮**（`PC 自适应` / `手机/Pad 宽屏 1366×768` / `小屏微信预览 1024×640` / `大屏幕 1920×1080`，可通过 `DISPLAY_PRESETS` 自定义）；默认安全 DPI 范围 `96,120,144` 防止 iPhone 3x 屏将桌面拉到 `288 DPI`；默认光标尺寸 `20` 且关闭浏览器 CSS 光标防偏移；支持 `DISPLAY_PRESET=pad` 大图标大顶栏外观预设。 |
+| **4. 雾凇拼音每次重启都要手动初始化并调优先级** | 构建阶段锁定 `rime-ice` 具体 commit 并用 `rime_deployer --build` **预编译词库**到 `/defaults/rime-ice/build`；写入匹配的 `user.yaml` / `installation.yaml` 避免首次启动重复编译；预置 `fcitx5/profile`（`DefaultIM=rime`）与 `config`；首次启动 `cp -a` 初始化到 `/config/.local/share/fcitx5/rime`，重启容器不丢失词库与配置。 |
+| **5. 直接映射微信目录导致 `root` 权限冲突（Issue #4 / #7）** | 遵循 LinuxServer `PUID`/`PGID` 规范（不再在 Compose 中写死 `user: "1000:1000"`）；新增防符号链接的 `init-wechat-perms` 服务，按需修正核心配置及挂载目录属主（大目录默认只修顶层，可通过 `FIX_PERMS=all` 全量修复），并检测提示旧版残留悬空软链。 |
+| **6. 安全加固 & 自定义 `sudo` 密码** | 支持 `SUDO_PASSWORD` / `SUDO_PASSWORD_FILE` / `SUDO_PASSWORD_HASH` 为 `abc` 设置自定义 `sudo` 密码（启动后立即从 s6 环境变量清除），也支持 `DISABLE_SUDO=true` 完全禁用 `sudo`；推荐仅绑定 `127.0.0.1:3000` 供本机 Nginx HTTPS 反代或 SSH 隧道使用，并支持 `SELKIES_ALLOWED_ORIGINS` 防跨站 WebSocket 劫持。 |
 
-> **说明**：v1.3 起不再暴露 `5901`（VNC）和 `6901`（noVNC）端口，统一使用 **`3000`（HTTP，供 Nginx 反代）** 与 **`3001`（HTTPS，自签名直连）**。如需继续使用旧版 VNC 客户端，请使用 `v1.1` / `main` 分支镜像。
+> **说明**：v1.3 起不再暴露 `5901`（VNC）和 `6901`（noVNC）端口，统一使用 **`3000`（HTTP，供 Nginx 反代 / SSH 隧道）** 与 **`3001`（HTTPS，自签名直连）**。如需继续使用旧版 VNC 客户端，请使用 `v1.1` / `main` 分支镜像。
 
 ---
 
@@ -79,10 +80,23 @@ services:
       # - SUDO_PASSWORD_HASH=$$y$$...      # 已加密的 shadow 哈希（Compose 中 $ 需写成 $$）
       # - DISABLE_SUDO=true                # 取消注释可彻底禁用 sudo
       # --- 安全与功能开关 ---
-      - SELKIES_ALLOWED_ORIGINS=https://wechat.example.com # 改为你的 HTTPS 反代域名，防止跨站 WebSocket 劫持
+      # 默认留空即启用严格同源校验，同时兼容 HTTPS 反代域名与 http://localhost:3000 SSH 隧道；
+      # 如需显式限制来源，可取消注释并按逗号分隔填写：
+      # - SELKIES_ALLOWED_ORIGINS=https://wechat.example.com,http://localhost:3000
       - START_DOCKER=false                 # 关闭容器内 Docker-in-Docker
       - NO_GAMEPAD=true                    # 禁用不需要的虚拟手柄
       - AUTO_START_WECHAT=true             # 设为 false 可仅启动 XFCE 桌面
+      # --- 显示与控制台预设（均已内置合理默认值，按需取消注释覆盖）---
+      # - DISPLAY_PRESET=pad               # 设为 pad 启用大桌面图标(76px)与大顶栏(38px)外观预设
+      # - DESKTOP_ICON_SIZE=76             # 可选：单独覆盖桌面图标大小（16-192）
+      # - PANEL_SIZE=38                    # 可选：单独覆盖顶栏高度（16-128）
+      # - PANEL_ICON_SIZE=24               # 可选：单独覆盖顶栏图标大小（0-128）
+      # - DISPLAY_PRESETS=PC自适应:auto:96,手机/Pad宽屏:1366x768:96:scale,小屏微信预览:1024x640:96:scale,大屏幕:1920x1080:96:scale
+      # - DISPLAY_PRESETS=off              # 设为 off 可关闭控制台一键预设按钮并回退内置前端
+      # - SELKIES_UI_SIDEBAR_SHOW_APPS=false # 隐藏菜单里的“安装和管理应用程序”入口
+      # - SELKIES_ENABLE_SHARING=false     # 关闭多端并存（新设备打开时直接接管主画面）
+      # - SELKIES_MICROPHONE_ENABLED=true  # 镜像已默认开启，如需彻底关闭请改为 false
+      # - SELKIES_MICROPHONE_ON_START=demand # 镜像已默认按需唤起（录音时自动请求权限）
       # - FIX_PERMS=all                    # 仅在迁移后大目录内部存在大量权限错乱时临时开启一次
     volumes:
       # 推荐：统一持久化 /config（包含微信数据、桌面配置、雾凇拼音词库与配置）
@@ -159,16 +173,50 @@ server {
 ## 使用说明
 
 ### 1. 开启音频与麦克风
-打开网页后，展开左侧 **Selkies 侧边栏**：
-- 打开 **Audio** 开关即可听到容器内微信声音/语音消息；
-- 打开 **Microphone** 开关并在浏览器弹窗中允许麦克风权限，即可在微信语音/视频通话中传入麦克风声音。
+镜像已默认开启 `SELKIES_MICROPHONE_ENABLED=true` 与 `SELKIES_MICROPHONE_ON_START=demand`（微信语音/通话需要录音时自动请求麦克风权限）：
+- 首次打开网页时若无声音，展开顶部 **`v` 工具栏**（默认顶部悬浮布局，也可切回左侧边栏）开启 **Audio** 开关即可听到容器内微信声音/语音消息；
+- 在微信内发起语音消息或语音/视频通话时，浏览器会弹出麦克风权限请求，点击允许即可使用（亦可在工具栏手动点亮 **Microphone**）。
+- **注意**：现代浏览器仅在 **`https://`** 或 **`http://localhost`** 下开放麦克风与自动剪贴板权限。
 
-### 2. 使用雾凇拼音（Rime-ice）
+### 2. 控制台一键屏幕适配预设（PC / 手机 H5 / 平板 / 车机）
+展开顶部 **`v` 工具栏 → 屏幕设置**，即可看到内置的 4 个一键适配按钮（各设备浏览器独立保存，互不干扰）：
+- **PC 自适应**（跟随窗口）：原生 1:1 高清自适应，关闭 CSS 拉伸；
+- **手机/Pad 宽屏**（`1366×768`）：固定宽屏并开启本地缩放对齐屏幕宽度，避免手机 3x 高分屏切出竖长条；
+- **小屏微信预览**（`1024×640`）：适合小窗或低带宽快速浏览消息；
+- **大屏幕**（`1920×1080`）：大屏高清固定比例输出。
+
+如需自定义预设按钮，可在 `docker-compose.yml` 设置 `DISPLAY_PRESETS`（格式：`名称:auto[:DPI]` 或 `名称:宽x高[:DPI[:scale|exact]]`，多项用英文逗号分隔；设为 `off` 可关闭预设按钮并回退内置前端）：
+
+```yaml
+- "DISPLAY_PRESETS=PC自适应:auto:96,手机/Pad宽屏:1366x768:96:scale,小屏微信预览:1024x640:96:scale,大屏幕:1920x1080:96:scale"
+```
+
+### 3. 桌面大图标 / 大顶栏预设（`DISPLAY_PRESET=pad`）
+新容器默认已将顶栏高度调整为 `32px`（图标 `20px`）以避免高 DPI 下时间文字重叠。如需类似 PadOS 的大图标/大顶栏桌面，可在 `docker-compose.yml` 中添加：
+
+```yaml
+- "DISPLAY_PRESET=pad" # 桌面图标 76px、顶栏 38px、顶栏图标 24px
+```
+
+也可通过 `DESKTOP_ICON_SIZE`、`PANEL_SIZE`、`PANEL_ICON_SIZE` 单独覆盖。**未设置这些变量时不会覆盖你在桌面里手动修改过的配置。**
+
+### 4. 内网加密访问（SSH 隧道免证书）
+若服务器仅在 `docker-compose.yml` 中映射了 `127.0.0.1:3000:3000`，可在公司电脑终端建立 SSH 加密隧道（防内网监听、免自签名证书警告）：
+
+```bash
+ssh -N -L 3000:127.0.0.1:3000 root@你的服务器IP
+```
+
+随后浏览器访问 `http://localhost:3000` 即可完整使用音频、麦克风和中文剪贴板。
+
+> **提示**：修改 `docker-compose.yml` 里的环境变量或 `ports` 后，请务必执行 **`docker compose up -d`**（`docker restart` 不会重新读取新配置）。
+
+### 5. 使用雾凇拼音（Rime-ice）
 - 容器已预装并预编译雾凇拼音（锁定 commit 构建），默认启用 `rime` 作为中文输入法，**无需任何手动初始化**。
 - 在微信或任意应用内按 **`Ctrl + Space`** 切换中英文输入；按 **`F4`** 或 `` Ctrl + ` `` 打开 Rime 方案菜单。
 - 若需调整候选词或主题，可直接在桌面菜单打开 **Fcitx5 配置**（`fcitx5-config-qt`）。所有自定义与词库均保存在 `/config/.local/share/fcitx5/rime` 与 `/config/.config/fcitx5`，重启容器自动保留。
 
-### 3. 扩展安装 QQ / Telegram 等软件
+### 6. 扩展安装 QQ / Telegram 等软件
 在桌面打开终端执行（若设置了 `SUDO_PASSWORD`，输入对应密码；若设置了 `DISABLE_SUDO=true`，需在宿主机使用 `docker exec -u 0` 安装）：
 
 ```bash
