@@ -1,9 +1,10 @@
 # Nginx SSL + Tinyauth v5 + dsq-docker-wechat 一键部署
 
-本目录提供一套单 `docker-compose.yml`（配合可选叠加文件）部署栈：
-- **Nginx (`nginx:1.27-alpine`)**：唯一对外暴露 HTTPS 端口，内置 WebSocket 透传、`$http_host` 端口保留、登录限流（HTTP `429`）、未知 SNI 握手拒收、TLS session ticket 禁用与安全响应头；
-- **Tinyauth v5 (`ghcr.io/tinyauthapp/tinyauth:v5`)**：超轻量认证网关（约 15–30MB 内存），支持 bcrypt 密码、**TOTP 2FA 双因素认证**、登录失败锁定与会话最大生命周期上限，不暴露宿主机端口；
-- **微信容器 (`dsq-docker-wechat:v1.3`)**：默认仅在内部 Docker 网络运行，**不向宿主机映射 `3000/3001`**，避免绕过认证网关，也无需再设置容器内 `PASSWORD` 造成双重弹窗；如需保留 SSH 隧道可叠加 `docker-compose.ssh.yml`（严格仅绑定 `127.0.0.1`）。
+本目录提供一套单 `docker-compose.yml`（配合可选叠加文件）部署栈，改完 `.env` 后直接执行 **`docker compose up -d`** 即可自动完成初始化并启动全部服务：
+- **`tinyauth-init`（一次性初始化，无网络）**：首次启动自动复用 `.env` 中的 `CUSTOM_USER` 与 `PASSWORD` 生成 bcrypt 哈希（默认同时开启 TOTP 2FA），自动校准 `./tinyauth` 目录与文件权限（`0700`/`0600`，属主 `PUID:PGID`），不向日志输出任何敏感信息；
+- **Nginx (`nginx:1.27-alpine`)**：唯一对外暴露 HTTPS 端口，支持 `SSL_CERTS_DIR` 直接只读挂载宿主机现有证书目录；内置 WebSocket 透传、`$http_host` 端口保留、登录限流（HTTP `429`）、未知 SNI 握手拒收、TLS session ticket 禁用与凭据头剥离；
+- **Tinyauth v5 (`ghcr.io/tinyauthapp/tinyauth:v5`)**：超轻量认证网关（约 15–30MB 内存），非 root 只读运行，支持 bcrypt 密码、**TOTP 2FA 双因素认证**、登录失败锁定与会话最大生命周期上限，不暴露宿主机端口；
+- **微信容器 (`dsq-docker-wechat:v1.3`)**：默认仅在内部 Docker 网络运行，**不向宿主机映射 `3000/3001`**，且不接收 `PASSWORD`（避免与 Tinyauth 产生双重登录弹窗）；如需保留 SSH 隧道可叠加 `docker-compose.ssh.yml`（严格仅绑定 `127.0.0.1`）。
 
 ## 两种部署模式
 
@@ -16,42 +17,39 @@
 
 > **模式 1 域名提示**：模式 1 依赖父域名共享 Cookie，因此 `AUTH_DOMAIN` 与 `WECHAT_DOMAIN` **必须处于同一父域名下**，不要直接使用根级动态域名（如 `xxx.duckdns.org`）；若只有单域名或根级 DDNS，请选用**模式 2**。
 
-## 4 步快速启动
+## 2 步一键启动
 
-1. **复制环境变量模板并按模式填写**
+1. **编辑 `.env`**
    ```bash
    cp .env.example .env
    chmod 600 .env
    vim .env
    ```
-   - **模式 1**：填写 `WECHAT_DOMAIN`、`AUTH_DOMAIN`、`HTTPS_PORT`（默认 `443`）与 `TINYAUTH_APPURL`（非 `443` 时必须带上端口，如 `https://auth.example.com:8443`）。
-   - **模式 2**：取消注释 `COMPOSE_FILE=docker-compose.yml:docker-compose.same-domain.yml`，填写 `WECHAT_DOMAIN`、`HTTPS_PORT`（如 `8443`）、`AUTH_HTTPS_PORT`（如 `8444`）与 `TINYAUTH_APPURL=https://你的域名:8444`（`AUTH_DOMAIN` 自动复用 `WECHAT_DOMAIN`）。
+   只需填写：
+   - **模式与域名**：
+     - 模式 1：填 `WECHAT_DOMAIN`、`AUTH_DOMAIN`、`HTTPS_PORT`（默认 `443`）与 `TINYAUTH_APPURL`（非 `443` 须带端口）。
+     - 模式 2：取消注释 `COMPOSE_FILE=docker-compose.yml:docker-compose.same-domain.yml`，填 `WECHAT_DOMAIN`、`HTTPS_PORT`（如 `8443`）、`AUTH_HTTPS_PORT`（如 `8444`）与 `TINYAUTH_APPURL=https://你的域名:8444`。
+   - **账号密码（直接复用原变量）**：`CUSTOM_USER`、`PASSWORD`（若密码含 `$` 请用单引号包裹；不需要 2FA 可设 `TINYAUTH_ENABLE_TOTP=false`）。
+   - **SSL 证书目录**：`SSL_CERTS_DIR=/宿主机现有证书目录`（免手动 `cp`，兼容自动续签；若使用 Certbot 且存在软链，建议填 `SSL_CERTS_DIR=/etc/letsencrypt` 并指定 `WECHAT_SSL_CERT=/etc/nginx/certs/live/你的域名/fullchain.pem`、`WECHAT_SSL_KEY=/etc/nginx/certs/live/你的域名/privkey.pem`）。
+   - **微信数据目录**：`WECHAT_CONFIG_DIR=/你原来的宿主机config路径`。
 
-2. **放入 SSL 证书**
-   ```bash
-   mkdir -p certs
-   cp /你的证书路径/fullchain.pem certs/fullchain.pem
-   cp /你的证书路径/privkey.pem   certs/privkey.pem
-   chmod 600 certs/privkey.pem
-   ```
-   模式 1 如两子域证书分开存放，可在 `.env` 中分别指定 `WECHAT_SSL_CERT` / `AUTH_SSL_CERT`。
-
-3. **创建 Tinyauth 登录账号（可选开启 TOTP 2FA）**
-   ```bash
-   chmod +x init-user.sh
-   ./init-user.sh
-   ```
-   > `tinyauth` 容器已加固为非 root（`${PUID}:${PGID}`）+ 只读根文件系统 + `cap_drop: ALL`；脚本会自动将 `./tinyauth` 设为 `0700`、`users.txt` 设为 `0600`（如用 `root` 运行脚本，会按 `.env` 中的 `PUID`/`PGID` 自动设置属主）。如需手动写入 `./tinyauth/users.txt`，格式为 `用户名:bcrypt哈希` 或 `用户名:bcrypt哈希:TOTP密钥`（**写入文件时不要把 `$` 写成 `$$`**，只有直接写在 Compose 环境变量里才需要转义 `$$`）。
-
-4. **一键启动**
+2. **一条命令启动**
    ```bash
    docker compose up -d
    ```
-   浏览器打开 `https://你的域名`（或 `:8443`）即可自动跳转至 Tinyauth 登录页，登录成功后进入微信桌面。
+   若开启了 2FA（默认开启），首次启动后在终端扫码绑定并清理临时文件：
+   ```bash
+   cat ./tinyauth/totp-setup.txt
+   # 用手机验证器扫码绑定后，立即删除二维码文件：
+   rm -f ./tinyauth/totp-setup.txt
+   ```
+   > **初始化后安全收尾（推荐）**：账号写入 `./tinyauth/users.txt` 后，后续启动会自动跳过初始化。建议将 `.env` 中的明文 `PASSWORD=` 留空后再执行一次 `docker compose up -d`，避免明文密码残留在 `.env` 或初始化容器元数据中。
+   > 若希望**全程不在 `.env` 写明文密码**（或以后想交互式重置密码/追加用户），仍可继续使用 `./init-user.sh`。
 
 ## 常用验证与排错
 
 - 检查合并后的 Compose 配置：`docker compose config`
+- 查看初始化日志（不含任何密码/哈希/密钥）：`docker logs dsq-wechat-tinyauth-init`
 - 检查 Nginx 配置语法：`docker exec dsq-wechat-nginx nginx -t`
 - 查看 Tinyauth 日志：`docker logs -f dsq-wechat-tinyauth`
 - 验证端口隔离：

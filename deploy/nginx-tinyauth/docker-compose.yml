@@ -20,7 +20,7 @@ services:
     volumes:
       - ./nginx/00-common.conf:/etc/nginx/conf.d/00-common.conf:ro
       - ./nginx/default.conf.template:/etc/nginx/templates/default.conf.template:ro
-      - ./certs:/etc/nginx/certs:ro
+      - ${SSL_CERTS_DIR:-./certs}:/etc/nginx/certs:ro
     depends_on:
       - tinyauth
       - wechat
@@ -37,6 +37,35 @@ services:
     networks:
       - wechat_internal
 
+  # 一次性初始化任务：首次启动复用 .env 的 CUSTOM_USER 与 PASSWORD 自动生成 users.txt（可选 2FA）
+  # 若 ./tinyauth/users.txt 已存在则仅校验权限后直接退出，不输出任何密码/哈希/密钥到日志
+  tinyauth-init:
+    image: ghcr.io/tinyauthapp/tinyauth:v5
+    container_name: dsq-wechat-tinyauth-init
+    restart: "no"
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    entrypoint: ["/bin/sh", "/usr/local/bin/tinyauth-init.sh"]
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - INIT_USER=${CUSTOM_USER:-wechat}
+      - INIT_PASSWORD=${PASSWORD:-}
+      - INIT_ENABLE_TOTP=${TINYAUTH_ENABLE_TOTP:-true}
+    volumes:
+      - ./tinyauth:/data
+      - ./tinyauth-init.sh:/usr/local/bin/tinyauth-init.sh:ro
+
   tinyauth:
     image: ghcr.io/tinyauthapp/tinyauth:v5
     container_name: dsq-wechat-tinyauth
@@ -49,6 +78,9 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    depends_on:
+      tinyauth-init:
+        condition: service_completed_successfully
     # 不向宿主机映射端口：仅允许同网络内的 Nginx 通过 internal location 访问
     environment:
       - TINYAUTH_APPURL=${TINYAUTH_APPURL}
