@@ -4,6 +4,19 @@
 
 v1.3 基于 [LinuxServer Selkies (`ghcr.io/linuxserver/webtop:debian-xfce`)](https://docs.linuxserver.io/images/docker-baseimage-selkies/) 重构，解决此前 `consol/debian-xfce-vnc`（TigerVNC + noVNC）方案的核心痛点。
 
+## 快捷导航
+
+- **版本亮点**：[v1.3 新功能 / 修复](#v13-新功能--修复)
+- **配置与启动**：
+  - [快速启动（拉取镜像 / 自构建）](#快速启动)
+  - [单容器 `docker-compose.yml` 完整配置](#3-docker-composeyml)
+  - [公网 HTTPS + Tinyauth 2FA 一键部署页](deploy/nginx-tinyauth/README.md) · [一键部署快速启动](deploy/nginx-tinyauth/README.md#2-步一键启动) · [`.env.example` 配置模板](deploy/nginx-tinyauth/.env.example)
+  - [Nginx HTTPS 反向代理与公网安全方案](#nginx-https-反向代理重要)
+- **核心使用指南**：
+  - [音频与麦克风](#1-开启音频与麦克风) · [控制台分辨率与预设](#2-控制台一键屏幕适配预设pc--手机-h5--平板--车机) · [大图标大顶栏预设](#3-桌面大图标--大顶栏预设display_presetpad)
+  - [内网 SSH 隧道免证书访问](#4-内网加密访问ssh-隧道免证书) · [雾凇拼音（Rime-ice）](#5-使用雾凇拼音rime-ice) · [微信外部消息提醒](#7-微信通知转发到外部浏览器弹窗--bark--webhook)
+- **迁移、排错与预览**：[从 v1.1 / v1.2 迁移数据](#从-v11--v12-迁移数据) · [常见问题](#常见问题) · [效果预览](#效果预览)
+
 ## v1.3 新功能 / 修复
 
 | 此前问题 | v1.3 解决方案 |
@@ -186,7 +199,7 @@ server {
 仅靠容器内置 Basic Auth 暴露公网缺少 2FA 与防爆破保护。按安全性由高到低推荐：
 
 1. **零公网暴露（最安全）**：通过 **WireGuard / Tailscale / SSH 隧道**连入内网后再访问 `127.0.0.1:3000`，公网完全不开放登录入口。
-2. **公网浏览器直连推荐（Nginx `auth_request` + Tinyauth v5 / Authelia）**：提供现代登录页、TOTP 2FA、会话超时与防爆破；当容器仅在内部网络且流量只能经过 Nginx 时，可不设 `PASSWORD` / `SELKIES_BASIC_AUTH_PASSWORD_FILE` 以免双重弹窗。**本仓库已内置一键部署模板：[deploy/nginx-tinyauth/](deploy/nginx-tinyauth/)**（`Nginx SSL + Tinyauth v5 + dsq-docker-wechat`，改完 `.env` 后一条 `docker compose up -d` 自动复用 `CUSTOM_USER`/`PASSWORD` 初始化账号与 2FA，支持 `SSL_CERTS_DIR` 直挂宿主机证书目录、**同端口不同子域**与**同域名不同端口**双模式，并可叠加 `docker-compose.ssh.yml` 仅在 `127.0.0.1` 保留 SSH 隧道）。
+2. **公网浏览器直连推荐（Nginx `auth_request` + Tinyauth v5 / Authelia）**：提供现代登录页、TOTP 2FA、会话超时与防爆破；当容器仅在内部网络且流量只能经过 Nginx 时，可不设 `PASSWORD` / `SELKIES_BASIC_AUTH_PASSWORD_FILE` 以免双重弹窗。**本仓库已内置一键部署模板：[deploy/nginx-tinyauth/](deploy/nginx-tinyauth/)**（`Nginx SSL + Tinyauth v5 + dsq-docker-wechat`，改完 `.env` 后一条 `docker compose up -d` 自动根据 `AUTH_USER`/`AUTH_PASSWORD`/`AUTH_ENABLE_TOTP` 初始化账号与 2FA，支持 `SSL_CERTS_DIR` 直挂宿主机证书目录、**同端口不同子域**与**同域名不同端口**双模式，并可叠加 `docker-compose.ssh.yml` 仅在 `127.0.0.1` 保留 SSH 隧道）。
 3. **Cloudflare Access（Zero Trust）+ Tunnel**：无需暴露服务器公网端口和真实 IP，支持邮箱 OTP / SSO 登录，适合个人轻量化部署。
 4. **Nginx 双向 TLS（mTLS）**：校验客户端证书，适合固定 PC 办公设备（手机 iOS 安装/管理证书相对繁琐）。
 5. **仅用 Basic Auth 的最低加固底线**：必须启用 HTTPS + `SELKIES_BASIC_AUTH_PASSWORD_FILE` 独立强密码 + Nginx `limit_req` 限流 + Fail2Ban 自动封禁连续 `401` 的 IP + 容器开启 `DISABLE_SUDO=true`。
@@ -328,3 +341,29 @@ sudo apt-get install -f -y
 - **无法使用麦克风或剪贴板**：确认是通过 `https://`（或 `http://localhost`）访问，且浏览器未拒绝麦克风/剪贴板权限。
 - **微信未自启或需手动重启**：检查桌面是否有“微信”快捷方式，或在终端执行 `/usr/local/bin/wechat-launch`。
 - **安全提醒**：请务必同时设置网页密码（`PASSWORD` 或 `SELKIES_BASIC_AUTH_PASSWORD_FILE`）与自定义 `SUDO_PASSWORD`（或 `DISABLE_SUDO=true`），并通过 HTTPS 反代（建议配合 Authelia / Authentik / VPN）访问，勿将未加密 HTTP `3000` 直接暴露到公网。
+
+---
+
+## 效果预览
+
+> 截图持续补充中：将对应截图上传至 `docs/images/` 目录并取消下方图片注释即可在首页展示。
+
+### 1. 登录页面（Tinyauth 2FA / 认证入口）
+<!-- ![登录页面](docs/images/01-login.png) -->
+_待补充截图：`docs/images/01-login.png`_
+
+### 2. 打开微信（桌面与主界面）
+<!-- ![打开微信](docs/images/02-wechat-main.png) -->
+_待补充截图：`docs/images/02-wechat-main.png`_
+
+### 3. 控制台设置分辨率与一键预设
+<!-- ![控制台设置分辨率与预设](docs/images/03-display-presets.png) -->
+_待补充截图：`docs/images/03-display-presets.png`_
+
+### 4. 语音与麦克风
+<!-- ![语音与麦克风](docs/images/04-audio-mic.png) -->
+_待补充截图：`docs/images/04-audio-mic.png`_
+
+### 5. 微信外部提醒（浏览器弹窗 / Bark / Webhook）
+<!-- ![微信外部提醒](docs/images/05-external-notify.png) -->
+_待补充截图：`docs/images/05-external-notify.png`_

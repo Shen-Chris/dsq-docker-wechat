@@ -24,6 +24,12 @@ services:
     depends_on:
       - tinyauth
       - wechat
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx:noexec,nosuid,size=64m
+      - /run:noexec,nosuid,size=8m
+      - /etc/nginx/conf.d:noexec,nosuid,size=4m
+      - /tmp:noexec,nosuid,size=8m
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -35,9 +41,10 @@ services:
       - SETUID
       - DAC_OVERRIDE
     networks:
-      - wechat_internal
+      - auth_net
+      - wechat_net
 
-  # 一次性初始化任务：首次启动复用 .env 的 CUSTOM_USER 与 PASSWORD 自动生成 users.txt（可选 2FA）
+  # 一次性初始化任务：首次启动根据 .env 的 AUTH_USER / AUTH_PASSWORD / AUTH_ENABLE_TOTP 自动生成 users.txt
   # 若 ./tinyauth/users.txt 已存在则仅校验权限后直接退出，不输出任何密码/哈希/密钥到日志
   tinyauth-init:
     image: ghcr.io/tinyauthapp/tinyauth:v5
@@ -59,9 +66,9 @@ services:
     environment:
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
-      - INIT_USER=${CUSTOM_USER:-wechat}
-      - INIT_PASSWORD=${PASSWORD:-}
-      - INIT_ENABLE_TOTP=${TINYAUTH_ENABLE_TOTP:-true}
+      - AUTH_USER=${AUTH_USER:-wechat}
+      - AUTH_PASSWORD=${AUTH_PASSWORD:-}
+      - AUTH_ENABLE_TOTP=${AUTH_ENABLE_TOTP:-true}
     volumes:
       - ./tinyauth:/data
       - ./tinyauth-init.sh:/usr/local/bin/tinyauth-init.sh:ro
@@ -100,7 +107,7 @@ services:
     volumes:
       - ./tinyauth:/data
     networks:
-      - wechat_internal
+      - auth_net
 
   wechat:
     image: ${WECHAT_IMAGE:-ghcr.io/shen-chris/dsq-docker-wechat:v1.3}
@@ -108,13 +115,16 @@ services:
     hostname: wechat
     restart: unless-stopped
     # 不向宿主机映射 3000/3001：强制所有访问经过 Nginx SSL + Tinyauth 认证网关
-    # 因此这里故意不设置 PASSWORD，避免与 Tinyauth 产生双重登录弹窗
+    # 因此这里故意不向 wechat 传入 AUTH_PASSWORD 或 Selkies PASSWORD，避免与 Tinyauth 产生双重登录弹窗
     environment:
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
       - TZ=${TZ:-Asia/Shanghai}
       - LC_ALL=zh_CN.UTF-8
+      # 容器内 sudo 权限：公网部署默认 DISABLE_SUDO=true 最安全；
+      # 如需在容器内使用 sudo，请设 DISABLE_SUDO=false 并填写 SUDO_PASSWORD（启动后自动从 s6 环境变量清除）
       - DISABLE_SUDO=${DISABLE_SUDO:-true}
+      - SUDO_PASSWORD=${SUDO_PASSWORD:-}
       - START_DOCKER=false
       - NO_GAMEPAD=true
       - AUTO_START_WECHAT=true
@@ -133,8 +143,13 @@ services:
       - ${WECHAT_CONFIG_DIR:-./wechat_config}:/config
     shm_size: "4g"
     networks:
-      - wechat_internal
+      - wechat_net
 
 networks:
-  wechat_internal:
+  # 隔离认证网络（无外网出口）：仅连接 nginx <-> tinyauth，阻断 wechat 横向访问 tinyauth:3000 与 tinyauth 外联
+  auth_net:
+    driver: bridge
+    internal: true
+  # 业务网络：仅连接 nginx <-> wechat（供 wechat 连接腾讯服务器与 nginx 对外映射端口）
+  wechat_net:
     driver: bridge

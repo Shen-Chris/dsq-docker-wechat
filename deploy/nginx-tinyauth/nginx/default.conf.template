@@ -16,11 +16,15 @@ server {
     ssl_certificate_key ${AUTH_SSL_KEY};
     ssl_protocols       TLSv1.2 TLSv1.3;
 
+    client_max_body_size 64k;
+
     add_header Strict-Transport-Security "max-age=31536000" always;
     add_header X-Content-Type-Options "nosniff" always;
     add_header Referrer-Policy "no-referrer" always;
     add_header X-Frame-Options "DENY" always;
     add_header Content-Security-Policy "frame-ancestors 'none'" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()" always;
+    proxy_hide_header X-Powered-By;
 
     # 边缘 Nginx 直接使用 $remote_addr 覆盖客户端伪造的 X-Forwarded-For，避免绕过防爆破锁定；
     # 若前置 Cloudflare/CDN/上层反代，请另行配置 set_real_ip_from。
@@ -34,6 +38,8 @@ server {
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Port "";
+        proxy_set_header Forwarded "";
         proxy_set_header Proxy "";
     }
 
@@ -47,6 +53,8 @@ server {
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Port "";
+        proxy_set_header Forwarded "";
         proxy_set_header Proxy "";
     }
 }
@@ -66,11 +74,14 @@ server {
     add_header Referrer-Policy "no-referrer" always;
     add_header X-Frame-Options "SAMEORIGIN" always;
     add_header Content-Security-Policy "frame-ancestors 'self'" always;
+    add_header Permissions-Policy "geolocation=(), payment=(), usb=()" always;
+    proxy_hide_header X-Powered-By;
 
     # 内部认证子请求（外部不可直接访问）
     location = /tinyauth {
         internal;
         proxy_pass http://tinyauth:3000/api/auth/nginx;
+        proxy_http_version 1.1;
         proxy_pass_request_body off;
         proxy_set_header Content-Length "";
 
@@ -79,10 +90,14 @@ server {
         proxy_set_header X-Forwarded-Proto "";
         proxy_set_header X-Forwarded-Host "";
         proxy_set_header X-Forwarded-Uri "";
+        proxy_set_header X-Forwarded-Port "";
+        proxy_set_header Forwarded "";
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header Authorization $http_authorization;
-        proxy_set_header X-Api-Key $http_x_api_key;
+        # 禁止客户端在 WECHAT_DOMAIN 上直接携带 Authorization / X-Api-Key 绕过登录页限流（防暴力尝试与 bcrypt DoS）
+        proxy_set_header Authorization "";
+        proxy_set_header X-Api-Key "";
+        proxy_set_header Proxy "";
     }
 
     location / {
@@ -97,6 +112,7 @@ server {
         proxy_set_header Cookie "";
         proxy_set_header X-Api-Key "";
         proxy_set_header Authorization "";
+        proxy_set_header Forwarded "";
         proxy_set_header Proxy "";
         proxy_hide_header Content-Security-Policy;
 
