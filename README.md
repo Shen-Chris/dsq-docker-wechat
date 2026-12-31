@@ -367,21 +367,18 @@ PROXY_URL=http://127.0.0.1:7890 ./buildImagesWithProxy.sh
 > 截图持续补充中：将对应截图上传至 `docs/images/` 目录并取消下方图片注释即可在首页展示。
 
 ### 1. 登录页面（Tinyauth 2FA / 认证入口）
-<!-- ![登录页面](docs/images/01-login.png) -->
-_待补充截图：`docs/images/01-login.png`_
+<img width="1075" height="689" alt="20261231-180628-SH" src="https://github.com/user-attachments/assets/9ca1c07a-217e-43a8-bb56-fb8b5958d662" />
 
-### 2. 打开微信（桌面与主界面）
-<!-- ![打开微信](docs/images/02-wechat-main.png) -->
-_待补充截图：`docs/images/02-wechat-main.png`_
+### 2. 桌面与主界面（控制台设置分辨率与一键预设）
+<img width="1215" height="775" alt="20261231-171426-4a" src="https://github.com/user-attachments/assets/8025e6eb-24d1-4463-9178-59315e9db2a0" />
 
-### 3. 控制台设置分辨率与一键预设
-<!-- ![控制台设置分辨率与预设](docs/images/03-display-presets.png) -->
-_待补充截图：`docs/images/03-display-presets.png`_
+
+### 3. 打开微信 + 语音
+<img width="1215" height="775" alt="image" src="https://github.com/user-attachments/assets/ba1b7634-ae71-4721-bf2d-05d6a3c67a68" />
 
 ### 4. 语音与麦克风
-<!-- ![语音与麦克风](docs/images/04-audio-mic.png) -->
-_待补充截图：`docs/images/04-audio-mic.png`_
+<img width="1075" height="689" alt="image" src="https://github.com/user-attachments/assets/c84c81ca-76ef-4322-b113-7b027a8834d1" />
+
 
 ### 5. 微信外部提醒（浏览器弹窗 / Bark / Webhook）
-<!-- ![微信外部提醒](docs/images/05-external-notify.png) -->
-_待补充截图：`docs/images/05-external-notify.png`_
+<img width="485" height="175" alt="4d9e557b-11f2-4d5e-a50d-51f1b708261d" src="https://github.com/user-attachments/assets/1aa53119-5fd0-44d0-879b-ab77121bd520" />
