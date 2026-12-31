@@ -15,7 +15,10 @@
 | **模式 1（默认）：同端口不同子域** | `wechat.example.com` + `auth.example.com`（泛域名或两张证书） | 默认（无需设置 `COMPOSE_FILE`） | 父域共享（`TINYAUTH_AUTH_SUBDOMAINSENABLED=true`） |
 | **模式 2：同域名不同端口** | 单域名（如 `wechat.example.com:8443` + `:8444`，只需一张普通单域名证书） | `COMPOSE_FILE=docker-compose.yml:docker-compose.same-domain.yml` | **严格 Host-Only**（`TINYAUTH_AUTH_SUBDOMAINSENABLED=false`，不泄露给其他子域，且兼容根级 DDNS） |
 
-> **可选叠加 SSH 隧道**：在 `.env` 的 `COMPOSE_FILE` 末尾追加 `:docker-compose.ssh.yml`（模式 1 为 `COMPOSE_FILE=docker-compose.yml:docker-compose.ssh.yml`），即可仅在 `127.0.0.1:${SSH_LOCAL_PORT:-3000}` 暴露 HTTP 端口供 SSH 隧道免证书访问，同时公网依旧强制经过 Nginx SSL + Tinyauth 2FA。
+> **内外网同时访问（单套账号密码，无需配 `CUSTOM_USER` / `PASSWORD`）**：  
+> 在 `.env` 的 `COMPOSE_FILE` 末尾追加 `:docker-compose.ssh.yml`（例如模式 2 + SSH 为 `COMPOSE_FILE=docker-compose.yml:docker-compose.same-domain.yml:docker-compose.ssh.yml`），即可在**同一套容器栈**里同时使用：
+> - **外网（Nginx SSL）**：经 Tinyauth + 2FA 保护，使用 `AUTH_USER` / `AUTH_PASSWORD` 登录，**不会出现双重密码弹窗**；
+> - **内网（SSH 隧道）**：仅在 `127.0.0.1:${SSH_LOCAL_PORT:-3000}` 暴露 HTTP 端口，由 **SSH 本身提供强认证**，连接后访问 `http://localhost:3000` 直接进入微信（因此**依然不用配 `CUSTOM_USER` / `PASSWORD`**）。若跳板机无法 ProxyJump 必须绑定宿主机局域网 IP，请务必用防火墙仅放行跳板机 IP。
 
 > **模式 1 域名提示**：模式 1 依赖父域名共享 Cookie，因此 `AUTH_DOMAIN` 与 `WECHAT_DOMAIN` **必须处于同一父域名下**，不要直接使用根级动态域名（如 `xxx.duckdns.org`）；若只有单域名或根级 DDNS，请选用**模式 2**。
 
@@ -27,13 +30,18 @@
    chmod 600 .env
    vim .env
    ```
-   只需填写：
-   - **模式与域名**：
-     - 模式 1：填 `WECHAT_DOMAIN`、`AUTH_DOMAIN`、`HTTPS_PORT`（默认 `443`）与 `TINYAUTH_APPURL`（非 `443` 须带端口）。
-     - 模式 2：取消注释 `COMPOSE_FILE=docker-compose.yml:docker-compose.same-domain.yml`，填 `WECHAT_DOMAIN`、`HTTPS_PORT`（如 `8443`）、`AUTH_HTTPS_PORT`（如 `8444`）与 `TINYAUTH_APPURL=https://你的域名:8444`。
-   - **登录账号与 2FA**：`AUTH_USER`、`AUTH_PASSWORD`（若密码含 `$` 请用单引号包裹；不需要 2FA 可设 `AUTH_ENABLE_TOTP=false`）。如需在容器内使用 `sudo`，可将 `DISABLE_SUDO=false` 并填写 `SUDO_PASSWORD`。
-   - **SSL 证书目录**：`SSL_CERTS_DIR=/宿主机现有证书目录`（免手动 `cp`，兼容自动续签；若使用 Certbot 且存在软链，建议填 `SSL_CERTS_DIR=/etc/letsencrypt` 并指定 `WECHAT_SSL_CERT=/etc/nginx/certs/live/你的域名/fullchain.pem`、`WECHAT_SSL_KEY=/etc/nginx/certs/live/你的域名/privkey.pem`）。
-   - **微信数据目录**：`WECHAT_CONFIG_DIR=/你原来的宿主机config路径`。
+   - **必填 / 必改项**：
+     - **域名与地址**：
+       - 模式 1：填 `WECHAT_DOMAIN`、`AUTH_DOMAIN`、`HTTPS_PORT`（默认 `443`）与 `TINYAUTH_APPURL`（非 `443` 须带端口）。
+       - 模式 2：取消注释 `COMPOSE_FILE=docker-compose.yml:docker-compose.same-domain.yml`，填 `WECHAT_DOMAIN`、`HTTPS_PORT`（如 `8443`）、`AUTH_HTTPS_PORT`（如 `8444`）与 `TINYAUTH_APPURL=https://你的域名:8444`。
+     - **登录账号（全局唯一一套）**：`AUTH_USER`、`AUTH_PASSWORD`（强制 8–72 字节强密码；若含 `$` 请用单引号包裹；**不要再配置 `CUSTOM_USER` / `PASSWORD`**）。
+     - **SSL 证书目录**：`SSL_CERTS_DIR=/宿主机现有证书目录`（免手动 `cp`，兼容自动续签；若使用 Certbot 且存在软链，建议填 `SSL_CERTS_DIR=/etc/letsencrypt` 并指定 `WECHAT_SSL_CERT=/etc/nginx/certs/live/你的域名/fullchain.pem`、`WECHAT_SSL_KEY=/etc/nginx/certs/live/你的域名/privkey.pem`）。
+     - **微信数据目录**：`WECHAT_CONFIG_DIR=/你原来的宿主机config路径`。
+   - **按需可选项**：
+     - `COMPOSE_FILE`：如需同时使用内网 SSH 隧道，在末尾追加 `:docker-compose.ssh.yml`（可配合 `SSH_LOCAL_PORT=3000`）。
+     - `AUTH_ENABLE_TOTP`：默认 `true` 开启 2FA；不需要可改为 `false`。
+     - `DISABLE_SUDO` / `SUDO_PASSWORD`：默认 `DISABLE_SUDO=true` 最安全；如需在容器内用 `sudo` 装软件，设 `DISABLE_SUDO=false` 并填写 `SUDO_PASSWORD`。
+     - `NOTIFY_*`：浏览器弹窗默认开启；如需手机 Bark 或 Webhook 推送，取消注释填写即可。
 
 2. **一条命令启动**
    ```bash
