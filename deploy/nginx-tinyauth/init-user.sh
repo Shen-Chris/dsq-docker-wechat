@@ -8,12 +8,14 @@ TMP_OUT="$(mktemp)"
 chmod 0600 "${TMP_OUT}"
 trap 'rm -f "${TMP_OUT}"' EXIT
 
+umask 077
 mkdir -p "${DATA_DIR}"
+chmod 0700 "${DATA_DIR}"
 
 read -r -p "请输入 Tinyauth 登录用户名 [wechat]: " username
 username="${username:-wechat}"
-if [[ "${username}" == *:* ]]; then
-  echo "ERROR: 用户名不能包含冒号 ':'。" >&2
+if [[ ! "${username}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "ERROR: 用户名仅允许字母、数字、点、下划线和连字符。" >&2
   exit 1
 fi
 
@@ -26,9 +28,11 @@ if [[ -z "${password}" || "${password}" != "${password_confirm}" ]]; then
   exit 1
 fi
 
-echo "=== 1. 生成 bcrypt 用户哈希 ==="
-docker run --rm ghcr.io/tinyauthapp/tinyauth:v5 \
-  user create --username "${username}" --password "${password}" > "${TMP_OUT}" 2>&1
+echo "=== 1. 生成 bcrypt 用户哈希（通过 stdin 传递，不暴露在宿主机进程参数中）==="
+printf '%s\n' "${password}" | docker run -i --rm --entrypoint sh ghcr.io/tinyauthapp/tinyauth:v5 -c '
+  IFS= read -r pw
+  exec tinyauth user create --username "$1" --password "$pw"
+' -- "${username}" > "${TMP_OUT}" 2>&1
 unset password password_confirm
 
 RAW_USER="$(sed -E 's/\x1b\[[0-9;]*m//g' "${TMP_OUT}" | sed -n 's/^TINYAUTH_AUTH_USERS=//p' | head -n 1 | tr -d '\r')"
@@ -41,8 +45,10 @@ FINAL_USER="${RAW_USER}"
 read -r -p "是否同时启用 TOTP 双因素认证 (2FA)? [Y/n]: " enable_totp
 if [[ "${enable_totp,,}" != "n" && "${enable_totp,,}" != "no" ]]; then
   echo "=== 2. 请使用手机验证器（Google Authenticator / 1Password / iOS 密码）扫描二维码 ==="
-  docker run --rm ghcr.io/tinyauthapp/tinyauth:v5 \
-    totp generate --user "${RAW_USER}" | tee "${TMP_OUT}"
+  printf '%s\n' "${RAW_USER}" | docker run -i --rm --entrypoint sh ghcr.io/tinyauthapp/tinyauth:v5 -c '
+    IFS= read -r u
+    exec tinyauth totp generate --user "$u"
+  ' | tee "${TMP_OUT}"
   TOTP_USER="$(sed -E 's/\x1b\[[0-9;]*m//g' "${TMP_OUT}" | sed -n "s/^Finally, add your user '.*' back to your configuration:[[:space:]]*//p" | head -n 1 | tr -d '\r')"
   if [[ -n "${TOTP_USER}" && "${TOTP_USER}" == "${username}:"*:* ]]; then
     FINAL_USER="${TOTP_USER}"
@@ -51,9 +57,22 @@ if [[ "${enable_totp,,}" != "n" && "${enable_totp,,}" != "no" ]]; then
   fi
 fi
 
-umask 077
 printf '%s\n' "${FINAL_USER}" > "${USERS_FILE}"
-chmod 0640 "${USERS_FILE}"
+chmod 0600 "${USERS_FILE}"
+
+if [[ "$(id -u)" -eq 0 ]]; then
+  target_uid="1000"
+  target_gid="1000"
+  if [[ -f "${SCRIPT_DIR}/.env" ]]; then
+    env_uid="$(sed -n 's/^PUID=\([0-9][0-9]*\).*/\1/p' "${SCRIPT_DIR}/.env" | head -n 1)"
+    env_gid="$(sed -n 's/^PGID=\([0-9][0-9]*\).*/\1/p' "${SCRIPT_DIR}/.env" | head -n 1)"
+    [[ -n "${env_uid}" ]] && target_uid="${env_uid}"
+    [[ -n "${env_gid}" ]] && target_gid="${env_gid}"
+  fi
+  chown "${target_uid}:${target_gid}" "${DATA_DIR}" "${USERS_FILE}"
+  echo "已设置 ${DATA_DIR} 与 ${USERS_FILE} 属主为 ${target_uid}:${target_gid}（适配非 root Tinyauth 容器）。"
+fi
+
 echo
-echo "已写入 ${USERS_FILE}（权限 0640；文件格式无需 $$ 转义）。"
+echo '已写入 '"${USERS_FILE}"'（目录 0700、文件 0600；文件格式无需 $$ 转义）。'
 echo "下一步：docker compose up -d"

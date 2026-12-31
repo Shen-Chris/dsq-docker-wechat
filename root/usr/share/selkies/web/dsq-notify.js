@@ -20,6 +20,8 @@
   let baseTitle = document.title || "dsq-docker-wechat";
   let observer = null;
   let rafScheduled = false;
+  let inFlight = false;
+  let authPaused = false;
 
   function storageGet(key) {
     try {
@@ -379,14 +381,16 @@
     if (window.Notification.permission !== "granted") return;
     if (isMuted()) return;
     try {
-      const n = new window.Notification(
-        typeof ev.title === "string" && ev.title ? ev.title : "微信新消息",
-        {
-          body: typeof ev.body === "string" ? ev.body : "",
-          icon: "./icon.png",
-          tag: "dsq-wechat-" + String(ev.seq || Date.now()),
-        }
-      );
+      const title =
+        typeof ev.title === "string" && ev.title
+          ? ev.title.slice(0, 128)
+          : "微信新消息";
+      const body = typeof ev.body === "string" ? ev.body.slice(0, 500) : "";
+      const n = new window.Notification(title, {
+        body: body,
+        icon: "./icon.png",
+        tag: "dsq-wechat-" + String(ev.seq || Date.now()),
+      });
       n.onclick = function () {
         try {
           window.focus();
@@ -418,18 +422,29 @@
   }
 
   function pollEvents() {
-    if (!enabled) return;
+    if (!enabled || inFlight || authPaused) return;
+    inFlight = true;
     const headers = {};
     if (lastEtag) {
       headers["If-None-Match"] = lastEtag;
     }
     fetch(EVENTS_URL, {
       cache: "no-store",
+      credentials: "same-origin",
       redirect: "manual",
       headers: headers,
     })
       .then(function (resp) {
-        if (resp.type === "opaqueredirect" || resp.status === 304) return null;
+        if (
+          resp.type === "opaqueredirect" ||
+          resp.status === 401 ||
+          resp.status === 403
+        ) {
+          // Pause polling until user returns to the tab to avoid spamming auth/fail2ban.
+          authPaused = true;
+          return null;
+        }
+        if (resp.status === 304) return null;
         if (!resp.ok) return null;
         const etag = resp.headers.get("ETag");
         if (etag) lastEtag = etag;
@@ -473,15 +488,26 @@
       })
       .catch(function () {
         // Silently ignore transient network errors
+      })
+      .finally(function () {
+        inFlight = false;
       });
+  }
+
+  function resumeAndPoll() {
+    stopTitleFlash();
+    if (authPaused) {
+      authPaused = false;
+      pollEvents();
+    }
   }
 
   function init() {
     if (document.title) baseTitle = document.title;
     document.addEventListener("visibilitychange", function () {
-      if (!document.hidden) stopTitleFlash();
+      if (!document.hidden) resumeAndPoll();
     });
-    window.addEventListener("focus", stopTitleFlash);
+    window.addEventListener("focus", resumeAndPoll);
 
     startObserver();
     pollEvents();

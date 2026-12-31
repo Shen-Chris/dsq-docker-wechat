@@ -23,6 +23,16 @@ services:
     depends_on:
       - tinyauth
       - wechat
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+      - CHOWN
+      - SETGID
+      - SETUID
+      - DAC_OVERRIDE
     networks:
       - wechat_internal
 
@@ -30,6 +40,14 @@ services:
     image: ghcr.io/tinyauthapp/tinyauth:v5
     container_name: dsq-wechat-tinyauth
     restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     # 不向宿主机映射端口：仅允许同网络内的 Nginx 通过 internal location 访问
     environment:
       - TINYAUTH_APPURL=${TINYAUTH_APPURL}
@@ -40,6 +58,7 @@ services:
       - TINYAUTH_AUTH_LOGINTIMEOUT=${TINYAUTH_LOGIN_TIMEOUT:-300}
       - TINYAUTH_AUTH_TRUSTEDPROXIES=172.16.0.0/12,10.0.0.0/8,192.168.0.0/16
       - TINYAUTH_DATABASE_PATH=/data/tinyauth.db
+      - TINYAUTH_RESOURCES_PATH=/data/resources
       - TINYAUTH_LABELPROVIDER=none
       - TINYAUTH_ANALYTICS_ENABLED=false
       - TINYAUTH_UI_TITLE=${TINYAUTH_UI_TITLE:-WeChat Login}

@@ -1,0 +1,4 @@
+.env
+certs/
+tinyauth/
+wechat_config/

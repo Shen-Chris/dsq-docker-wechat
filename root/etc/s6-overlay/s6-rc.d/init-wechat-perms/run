@@ -176,6 +176,7 @@ if [ ! -f "${WEB_ROOT_DIR}/index.html" ]; then
   echo "[init-wechat-perms] INFO: ${WEB_ROOT_DIR}/index.html not found; falling back to built-in Selkies web client."
 else
   # Initialize browser notification event file (root-owned parent dir prevents abc from creating/renaming files).
+  rm -f "${NOTIFY_EVENTS_JSON}"
   if [[ "${browser_notify_enabled}" == "true" ]]; then
     printf '{"enabled":true,"seq":0,"events":[]}\n' > "${NOTIFY_EVENTS_JSON}"
     chown abc:abc "${NOTIFY_EVENTS_JSON}"

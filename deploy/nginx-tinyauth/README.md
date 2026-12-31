@@ -12,6 +12,7 @@
 1. **复制环境变量模板并修改域名**
    ```bash
    cp .env.example .env
+   chmod 600 .env
    vim .env
    ```
    > 若 `HTTPS_PORT` 不是 `443`（例如 `8443`），`TINYAUTH_APPURL` 必须同步带上端口：`https://auth.example.com:8443`。
@@ -21,6 +22,7 @@
    mkdir -p certs
    cp /你的证书路径/fullchain.pem certs/fullchain.pem
    cp /你的证书路径/privkey.pem   certs/privkey.pem
+   chmod 600 certs/privkey.pem
    ```
    如果两个子域证书分开存放，可在 `.env` 中分别指定 `WECHAT_SSL_CERT` / `AUTH_SSL_CERT`。
 
@@ -29,7 +31,7 @@
    chmod +x init-user.sh
    ./init-user.sh
    ```
-   > 如需手动写入 `./tinyauth/users.txt`，格式为 `用户名:bcrypt哈希` 或 `用户名:bcrypt哈希:TOTP密钥`（**写入文件时不要把 `$` 写成 `$$`**，只有直接写在 Compose 环境变量里才需要转义 `$$`）。
+   > `tinyauth` 容器已加固为非 root（`${PUID}:${PGID}`）+ 只读根文件系统 + `cap_drop: ALL`；脚本会自动将 `./tinyauth` 设为 `0700`、`users.txt` 设为 `0600`（如用 `root` 运行脚本，会按 `.env` 中的 `PUID`/`PGID` 自动设置属主）。如需手动写入 `./tinyauth/users.txt`，格式为 `用户名:bcrypt哈希` 或 `用户名:bcrypt哈希:TOTP密钥`（**写入文件时不要把 `$` 写成 `$$`**，只有直接写在 Compose 环境变量里才需要转义 `$$`）。
 
 4. **一键启动**
    ```bash

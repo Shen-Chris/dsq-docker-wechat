@@ -1,3 +1,9 @@
+# 0. 拒绝直接 IP / 未知域名 SNI 扫描（握手阶段直接断开，不泄露证书与登录入口）
+server {
+    listen 443 ssl default_server;
+    ssl_reject_handshake on;
+}
+
 # 1. Tinyauth 登录门户
 server {
     listen 443 ssl;
@@ -11,15 +17,31 @@ server {
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
     add_header X-Content-Type-Options "nosniff" always;
     add_header Referrer-Policy "no-referrer" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Content-Security-Policy "frame-ancestors 'none'" always;
 
-    location / {
-        limit_req zone=auth_limit burst=20 nodelay;
+    # 边缘 Nginx 直接使用 $remote_addr 覆盖客户端伪造的 X-Forwarded-For，避免绕过防爆破锁定；
+    # 若前置 Cloudflare/CDN/上层反代，请另行配置 set_real_ip_from。
+    location /api/ {
+        limit_req zone=auth_api_limit burst=10 nodelay;
         proxy_pass http://tinyauth:3000;
         proxy_http_version 1.1;
 
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $http_host;
+    }
+
+    location / {
+        limit_req zone=auth_ui_limit burst=40 nodelay;
+        proxy_pass http://tinyauth:3000;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-Host $http_host;
     }
@@ -51,7 +73,7 @@ server {
         proxy_set_header X-Forwarded-Proto "";
         proxy_set_header X-Forwarded-Host "";
         proxy_set_header X-Forwarded-Uri "";
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header Authorization $http_authorization;
         proxy_set_header X-Api-Key $http_x_api_key;
@@ -75,7 +97,7 @@ server {
         # 使用 $http_host 保留非 443 端口（如 :8443），兼容严格同源校验
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
 
         proxy_read_timeout 3600s;
