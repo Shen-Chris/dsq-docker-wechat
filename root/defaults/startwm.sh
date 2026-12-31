@@ -60,6 +60,14 @@ else
   rm -f "${AUTOSTART_DIR}/wechat.desktop"
 fi
 
+if [[ "${NOTIFY_ENABLED,,}" != "false" && "${NOTIFY_ENABLED,,}" != "0" && "${NOTIFY_ENABLED,,}" != "off" && "${NOTIFY_ENABLED,,}" != "no" ]]; then
+  if [ -f /defaults/xdg-autostart/dsq-notify.desktop ] && [ ! -f "${AUTOSTART_DIR}/dsq-notify.desktop" ]; then
+    cp /defaults/xdg-autostart/dsq-notify.desktop "${AUTOSTART_DIR}/dsq-notify.desktop"
+  fi
+else
+  rm -f "${AUTOSTART_DIR}/dsq-notify.desktop"
+fi
+
 # Desktop shortcut for WeChat
 DESKTOP_DIR="$(xdg-user-dir DESKTOP 2>/dev/null || echo "${HOME}/Desktop")"
 mkdir -p "${DESKTOP_DIR}"

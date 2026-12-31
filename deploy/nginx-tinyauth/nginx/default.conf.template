@@ -1,0 +1,87 @@
+# 1. Tinyauth 登录门户
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name ${AUTH_DOMAIN};
+
+    ssl_certificate     ${AUTH_SSL_CERT};
+    ssl_certificate_key ${AUTH_SSL_KEY};
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+
+    location / {
+        limit_req zone=auth_limit burst=20 nodelay;
+        proxy_pass http://tinyauth:3000;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $http_host;
+    }
+}
+
+# 2. 微信远程桌面（经 Tinyauth auth_request 保护）
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name ${WECHAT_DOMAIN};
+
+    ssl_certificate     ${WECHAT_SSL_CERT};
+    ssl_certificate_key ${WECHAT_SSL_KEY};
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+
+    # 内部认证子请求（外部不可直接访问）
+    location = /tinyauth {
+        internal;
+        proxy_pass http://tinyauth:3000/api/auth/nginx;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+
+        proxy_set_header X-Original-URL $scheme://$http_host$request_uri;
+        proxy_set_header X-Original-Method $request_method;
+        proxy_set_header X-Forwarded-Proto "";
+        proxy_set_header X-Forwarded-Host "";
+        proxy_set_header X-Forwarded-Uri "";
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header X-Api-Key $http_x_api_key;
+    }
+
+    location / {
+        auth_request /tinyauth;
+        auth_request_set $redirection_url $upstream_http_x_tinyauth_location;
+        error_page 401 403 =302 $redirection_url;
+
+        proxy_pass http://wechat:3000;
+        proxy_http_version 1.1;
+
+        # 避免将 API Key 透传给后端应用
+        proxy_set_header X-Api-Key "";
+
+        # WebSocket 支持（Selkies 音视频流、输入与剪贴板均复用此连接）
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+
+        # 使用 $http_host 保留非 443 端口（如 :8443），兼容严格同源校验
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        client_max_body_size 0;
+    }
+}

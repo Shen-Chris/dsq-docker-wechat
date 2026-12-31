@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=WeChat Notification Bridge
+Exec=/usr/local/bin/dsq-notify-bridge
+OnlyShowIn=XFCE;
+X-GNOME-Autostart-enabled=true

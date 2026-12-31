@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""Passive D-Bus org.freedesktop.Notifications bridge for dsq-docker-wechat.
+
+Forwards matching desktop notifications (default: WeChat) to:
+  1. In-place JSON event ring for Selkies browser system popups / tab flash
+  2. Bark API V2 (POST <base>/push JSON)
+  3. Generic Webhook (json / wecom / feishu / dingtalk / ntfy)
+
+Security & privacy:
+  - Uses passive D-Bus BecomeMonitor (never hooks WeChat or replies to bus calls).
+  - Never logs URLs, keys, tokens, or notification message contents.
+"""
+
+import collections
+import fcntl
+import json
+import os
+import queue
+import signal
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from gi.repository import Gio, GLib
+
+EVENTS_PATH = "/usr/share/selkies/web/dsq-notify-events.json"
+MAX_EVENTS = 20
+QUEUE_MAX = 64
+HTTP_TIMEOUT = 6
+ALLOWED_BARK_LEVELS = {"active", "timeSensitive", "passive", "critical"}
+ALLOWED_WEBHOOK_FORMATS = {"json", "wecom", "feishu", "dingtalk", "ntfy"}
+
+
+def env_bool(name, default=True):
+    raw = os.environ.get(name, "")
+    if raw == "":
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off", "none"}
+
+
+def env_secret(name):
+    file_path = os.environ.get(name + "_FILE", "").strip()
+    if file_path:
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                val = f.read().strip()
+                if val:
+                    return val
+        except OSError:
+            print(f"[dsq-notify] WARNING: Could not read {name}_FILE.", flush=True)
+    return os.environ.get(name, "").strip()
+
+
+def env_int(name, default, lo, hi):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return max(lo, min(hi, val))
+
+
+def is_http_url(url):
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def parse_bark_config():
+    raw_url = env_secret("NOTIFY_BARK_URL")
+    if not raw_url:
+        return None
+    if not is_http_url(raw_url):
+        print("[dsq-notify] WARNING: Ignoring invalid NOTIFY_BARK_URL scheme.", flush=True)
+        return None
+
+    parsed = urllib.parse.urlsplit(raw_url)
+    path = parsed.path.rstrip("/")
+    explicit_key = env_secret("NOTIFY_BARK_KEY")
+
+    if path.endswith("/push"):
+        if not explicit_key:
+            print("[dsq-notify] WARNING: NOTIFY_BARK_URL ends with /push but NOTIFY_BARK_KEY is empty.", flush=True)
+            return None
+        endpoint = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+        device_key = explicit_key
+    else:
+        if "/" in path:
+            base_path, last_seg = path.rsplit("/", 1)
+        else:
+            base_path, last_seg = "", path.lstrip("/")
+        if explicit_key:
+            # Explicit key passed alongside base URL (e.g. https://api.day.app)
+            endpoint_path = (path + "/push") if path else "/push"
+            endpoint = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, endpoint_path, "", ""))
+            device_key = explicit_key
+        elif last_seg:
+            endpoint_path = (base_path + "/push") if base_path else "/push"
+            endpoint = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, endpoint_path, "", ""))
+            device_key = urllib.parse.unquote(last_seg)
+        else:
+            print("[dsq-notify] WARNING: Could not determine Bark device_key from NOTIFY_BARK_URL.", flush=True)
+            return None
+
+    level = os.environ.get("NOTIFY_BARK_LEVEL", "active").strip()
+    if level not in ALLOWED_BARK_LEVELS:
+        level = "active"
+
+    icon = os.environ.get("NOTIFY_BARK_ICON", "").strip()
+    if icon and not is_http_url(icon):
+        icon = ""
+
+    click_url = os.environ.get("NOTIFY_BARK_CLICK_URL", "").strip()
+    if click_url and not is_http_url(click_url):
+        click_url = ""
+
+    return {
+        "endpoint": endpoint,
+        "device_key": device_key,
+        "group": os.environ.get("NOTIFY_BARK_GROUP", "WeChat").strip() or "WeChat",
+        "sound": os.environ.get("NOTIFY_BARK_SOUND", "").strip(),
+        "level": level,
+        "icon": icon,
+        "url": click_url,
+    }
+
+
+def parse_webhook_config():
+    url = env_secret("NOTIFY_WEBHOOK_URL")
+    if not url:
+        return None
+    if not is_http_url(url):
+        print("[dsq-notify] WARNING: Ignoring invalid NOTIFY_WEBHOOK_URL scheme.", flush=True)
+        return None
+
+    fmt = os.environ.get("NOTIFY_WEBHOOK_FORMAT", "json").strip().lower()
+    if fmt not in ALLOWED_WEBHOOK_FORMATS:
+        print("[dsq-notify] WARNING: Unsupported NOTIFY_WEBHOOK_FORMAT; using 'json'.", flush=True)
+        fmt = "json"
+
+    return {
+        "url": url,
+        "format": fmt,
+        "token": env_secret("NOTIFY_WEBHOOK_TOKEN"),
+    }
+
+
+def http_post(url, data, headers):
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+            resp.read(256)
+            return resp.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        return None
+
+
+def send_bark(cfg, title, body):
+    payload = {
+        "device_key": cfg["device_key"],
+        "title": title,
+        "body": body,
+        "group": cfg["group"],
+        "level": cfg["level"],
+    }
+    if cfg["sound"]:
+        payload["sound"] = cfg["sound"]
+    if cfg["icon"]:
+        payload["icon"] = cfg["icon"]
+    if cfg["url"]:
+        payload["url"] = cfg["url"]
+
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    status = http_post(cfg["endpoint"], data, headers)
+    if status is None or status >= 400:
+        print(f"[dsq-notify] WARNING: Bark delivery failed (status={status}).", flush=True)
+
+
+def send_webhook(cfg, app_name, title, body, ts_ms):
+    fmt = cfg["format"]
+    headers = {}
+    if cfg["token"]:
+        headers["Authorization"] = f"Bearer {cfg['token']}"
+
+    if fmt == "ntfy":
+        text = f"{title}\n{body}" if body else title
+        data = text.encode("utf-8")
+        headers["Content-Type"] = "text/plain; charset=utf-8"
+        headers["Tags"] = "speech_balloon"
+    elif fmt == "wecom":
+        text = f"{title}\n{body}" if body else title
+        payload = {"msgtype": "text", "text": {"content": text}}
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    elif fmt == "feishu":
+        text = f"{title}\n{body}" if body else title
+        payload = {"msg_type": "text", "content": {"text": text}}
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    elif fmt == "dingtalk":
+        text = f"{title}\n{body}" if body else title
+        payload = {"msgtype": "text", "text": {"content": text}}
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    else:
+        payload = {
+            "app": app_name,
+            "title": title,
+            "body": body,
+            "timestamp": ts_ms,
+        }
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+
+    status = http_post(cfg["url"], data, headers)
+    if status is None or status >= 400:
+        print(f"[dsq-notify] WARNING: Webhook delivery failed (format={fmt}, status={status}).", flush=True)
+
+
+def write_browser_events(seq, events):
+    payload = {
+        "enabled": True,
+        "seq": seq,
+        "events": list(events),
+    }
+    raw = json.dumps(payload, ensure_ascii=False) + "\n"
+    try:
+        # In-place update preserves root-owned web root directory security (abc cannot create/rename files there).
+        with open(EVENTS_PATH, "r+", encoding="utf-8") as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            try:
+                f.seek(0)
+                f.write(raw)
+                f.truncate()
+                f.flush()
+            finally:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        print("[dsq-notify] WARNING: Failed to update browser notification event file.", flush=True)
+
+
+def matches_app(patterns, match_all, app_name, app_icon, desktop_entry):
+    if match_all:
+        return True
+    haystacks = [
+        str(app_name or "").lower(),
+        str(app_icon or "").lower(),
+        str(desktop_entry or "").lower(),
+    ]
+    for pat in patterns:
+        for h in haystacks:
+            if pat in h:
+                return True
+    return False
+
+
+def main():
+    if not env_bool("NOTIFY_ENABLED", True):
+        return 0
+
+    browser_enabled = env_bool("NOTIFY_BROWSER", True) and os.path.isfile(EVENTS_PATH)
+    bark_cfg = parse_bark_config()
+    webhook_cfg = parse_webhook_config()
+
+    if not browser_enabled and not bark_cfg and not webhook_cfg:
+        print("[dsq-notify] No notification channels enabled; exiting.", flush=True)
+        return 0
+
+    # Single-instance lock
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip() or "/tmp"
+    lock_path = os.path.join(runtime_dir, "dsq-notify-bridge.lock")
+    try:
+        os.makedirs(runtime_dir, exist_ok=True)
+        lock_fd = open(lock_path, "w", encoding="utf-8")
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0
+    except OSError:
+        print("[dsq-notify] WARNING: Could not acquire lock file; continuing.", flush=True)
+        lock_fd = None
+
+    raw_apps = os.environ.get("NOTIFY_APPS", "wechat,微信").strip()
+    patterns = [p.strip().lower() for p in raw_apps.split(",") if p.strip()]
+    if not patterns:
+        patterns = ["wechat", "微信"]
+    match_all = "*" in patterns
+    hide_content = env_bool("NOTIFY_HIDE_CONTENT", False)
+    cooldown = env_int("NOTIFY_COOLDOWN", 2, 0, 300)
+
+    print(
+        "[dsq-notify] Active channels: "
+        f"browser={str(browser_enabled).lower()} "
+        f"bark={str(bark_cfg is not None).lower()} "
+        f"webhook={str(webhook_cfg is not None).lower()} "
+        f"hide_content={str(hide_content).lower()} "
+        f"cooldown={cooldown}s "
+        f"apps={','.join(patterns)}",
+        flush=True,
+    )
+
+    event_q = queue.Queue(maxsize=QUEUE_MAX)
+    stop_event = threading.Event()
+
+    def worker():
+        seq = 0
+        events = collections.deque(maxlen=MAX_EVENTS)
+        recent = {}
+        while not stop_event.is_set():
+            try:
+                item = event_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+
+            app_name, raw_title, raw_body = item
+            title = str(raw_title or "").strip()
+            body = str(raw_body or "").strip()
+
+            if hide_content:
+                title = "微信"
+                body = "你收到一条新消息"
+            elif not title and not body:
+                title = "微信"
+                body = "你收到一条新消息"
+            elif not title:
+                title = "微信"
+
+            now = time.monotonic()
+            if cooldown > 0:
+                key = (title, body)
+                last_ts = recent.get(key)
+                if last_ts is not None and (now - last_ts) < cooldown:
+                    continue
+                recent[key] = now
+                if len(recent) > 128:
+                    cutoff = now - cooldown
+                    recent = {k: v for k, v in recent.items() if v >= cutoff}
+
+            ts_ms = int(time.time() * 1000)
+            if browser_enabled:
+                seq += 1
+                events.append({
+                    "seq": seq,
+                    "app": app_name or "wechat",
+                    "title": title,
+                    "body": body,
+                    "ts": ts_ms,
+                })
+                write_browser_events(seq, events)
+
+            if bark_cfg is not None:
+                send_bark(bark_cfg, title, body)
+            if webhook_cfg is not None:
+                send_webhook(webhook_cfg, app_name or "wechat", title, body, ts_ms)
+
+    worker_thread = threading.Thread(target=worker, name="dsq-notify-worker", daemon=True)
+    worker_thread.start()
+
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    except Exception:
+        print("[dsq-notify] ERROR: Could not connect to D-Bus session bus.", flush=True)
+        stop_event.set()
+        return 1
+
+    loop = GLib.MainLoop()
+    monitoring = False
+
+    def on_msg(conn, msg, incoming):
+        nonlocal monitoring
+        if not monitoring:
+            # Must allow BecomeMonitor's own METHOD_RETURN through before dropping messages.
+            return msg
+        if (
+            incoming
+            and msg.get_message_type() == Gio.DBusMessageType.METHOD_CALL
+            and msg.get_interface() == "org.freedesktop.Notifications"
+            and msg.get_member() == "Notify"
+        ):
+            try:
+                body_var = msg.get_body()
+                if body_var is not None:
+                    vals = body_var.unpack()
+                    if len(vals) >= 7:
+                        app_name = vals[0]
+                        app_icon = vals[2]
+                        summary = vals[3]
+                        body_text = vals[4]
+                        hints = vals[6] if isinstance(vals[6], dict) else {}
+                        desktop_entry = hints.get("desktop-entry", "")
+                        if matches_app(patterns, match_all, app_name, app_icon, desktop_entry):
+                            try:
+                                event_q.put_nowait((str(app_name or ""), summary, body_text))
+                            except queue.Full:
+                                pass
+            except Exception:
+                pass
+        # Monitor connections must never send replies or pass incoming messages onward.
+        return None
+
+    bus.add_filter(on_msg)
+    try:
+        bus.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.Monitoring",
+            "BecomeMonitor",
+            GLib.Variant(
+                "(asu)",
+                (["type='method_call',interface='org.freedesktop.Notifications',member='Notify'"], 0),
+            ),
+            None,
+            Gio.DBusCallFlags.NONE,
+            -1,
+            None,
+        )
+        monitoring = True
+    except Exception:
+        print("[dsq-notify] ERROR: Failed to call BecomeMonitor on session bus.", flush=True)
+        stop_event.set()
+        return 1
+
+    def handle_stop(signum, frame):
+        stop_event.set()
+        GLib.idle_add(loop.quit)
+
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
+
+    try:
+        loop.run()
+    finally:
+        stop_event.set()
+        try:
+            event_q.put_nowait(None)
+        except queue.Full:
+            pass
+        worker_thread.join(timeout=2)
+        if lock_fd is not None:
+            try:
+                lock_fd.close()
+            except OSError:
+                pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

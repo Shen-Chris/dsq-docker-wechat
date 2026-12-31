@@ -15,6 +15,7 @@ LABEL org.opencontainers.image.description="dsq-docker-wechat v1.3 版本更新\
 - 默认顶部悬浮工具栏与控制台一键屏幕适配预设按钮（PC 自适应 / 手机Pad 宽屏 / 小屏微信预览 / 大屏幕，支持 DISPLAY_PRESETS 自定义）\n\
 - 优化默认光标尺寸与安全 DPI 范围，支持 DISPLAY_PRESET=pad 大图标大顶栏外观预设\n\
 - 预装并预编译雾凇拼音（Fcitx5 + Rime-ice，锁定 commit 避免供应链漂移），启动即用\n\
+- 支持可选 D-Bus 微信通知转发（浏览器弹窗与标签页闪烁默认开启，支持 Bark / Webhook 外部推送）\n\
 - 默认启用严格同源 WebSocket 校验、关闭远程命令通道，并修复 SELKIES_BASIC_AUTH_PASSWORD_FILE 自动启用认证\n\
 - 支持 SUDO_PASSWORD / SUDO_PASSWORD_FILE / SUDO_PASSWORD_HASH 自定义 sudo 密码与 DISABLE_SUDO 禁用\n\
 - 采用 PUID/PGID 与防符号链接的 s6 启动权限修复，兼容 /config 及子目录直接挂载\n\
@@ -31,6 +32,11 @@ ENV TITLE="dsq-docker-wechat" \
     SELKIES_CURSOR_SIZE="20" \
     SELKIES_USE_BROWSER_CURSORS="false" \
     SELKIES_SCALING_DPI="96,120,144" \
+    NOTIFY_ENABLED="true" \
+    NOTIFY_BROWSER="true" \
+    NOTIFY_APPS="wechat,微信" \
+    NOTIFY_HIDE_CONTENT="false" \
+    NOTIFY_COOLDOWN="2" \
     LC_ALL="zh_CN.UTF-8" \
     LANG="zh_CN.UTF-8" \
     LANGUAGE="zh_CN:zh" \
@@ -131,12 +137,19 @@ COPY root/ /
 RUN chmod +x \
       /defaults/startwm.sh \
       /usr/local/bin/wechat-launch \
+      /usr/local/bin/dsq-notify-bridge \
       /etc/s6-overlay/s6-rc.d/init-wechat-perms/run && \
     if [ -f /usr/share/selkies/web/dsq-presets.js ]; then \
       chmod a+r /usr/share/selkies/web/dsq-presets.js; \
     fi && \
+    if [ -f /usr/share/selkies/web/dsq-notify.js ]; then \
+      chmod a+r /usr/share/selkies/web/dsq-notify.js; \
+    fi && \
     if [ -f /usr/share/selkies/web/index.html ] && ! grep -q "dsq-presets.js" /usr/share/selkies/web/index.html; then \
       sed -i 's#</body>#<script defer src="./dsq-presets.js"></script></body>#' /usr/share/selkies/web/index.html; \
+    fi && \
+    if [ -f /usr/share/selkies/web/index.html ] && ! grep -q "dsq-notify.js" /usr/share/selkies/web/index.html; then \
+      sed -i 's#</body>#<script defer src="./dsq-notify.js"></script></body>#' /usr/share/selkies/web/index.html; \
     fi
 
 # 3000: HTTP (供 Nginx 反向代理), 3001: HTTPS (自签名直连)

@@ -1,0 +1,84 @@
+services:
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: dsq-wechat-nginx
+    restart: unless-stopped
+    ports:
+      - "${HTTPS_PORT:-443}:443"
+      # 如需 HTTP 自动跳转到 HTTPS，可按需开启 80 端口并在 default.conf.template 增加 80->443 server 块
+      # - "80:80"
+    environment:
+      # 仅替换以下变量，避免 envsubst 清空 Nginx 内置变量（如 $http_host、$connection_upgrade）
+      - NGINX_ENVSUBST_FILTER=^(WECHAT_DOMAIN|AUTH_DOMAIN|WECHAT_SSL_CERT|WECHAT_SSL_KEY|AUTH_SSL_CERT|AUTH_SSL_KEY)$$
+      - WECHAT_DOMAIN=${WECHAT_DOMAIN}
+      - AUTH_DOMAIN=${AUTH_DOMAIN}
+      - WECHAT_SSL_CERT=${WECHAT_SSL_CERT:-/etc/nginx/certs/fullchain.pem}
+      - WECHAT_SSL_KEY=${WECHAT_SSL_KEY:-/etc/nginx/certs/privkey.pem}
+      - AUTH_SSL_CERT=${AUTH_SSL_CERT:-/etc/nginx/certs/fullchain.pem}
+      - AUTH_SSL_KEY=${AUTH_SSL_KEY:-/etc/nginx/certs/privkey.pem}
+    volumes:
+      - ./nginx/00-common.conf:/etc/nginx/conf.d/00-common.conf:ro
+      - ./nginx/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ./certs:/etc/nginx/certs:ro
+    depends_on:
+      - tinyauth
+      - wechat
+    networks:
+      - wechat_internal
+
+  tinyauth:
+    image: ghcr.io/tinyauthapp/tinyauth:v5
+    container_name: dsq-wechat-tinyauth
+    restart: unless-stopped
+    # 不向宿主机映射端口：仅允许同网络内的 Nginx 通过 internal location 访问
+    environment:
+      - TINYAUTH_APPURL=${TINYAUTH_APPURL}
+      - TINYAUTH_AUTH_USERSFILE=/data/users.txt
+      - TINYAUTH_AUTH_SECURECOOKIE=true
+      - TINYAUTH_AUTH_SESSIONEXPIRY=${TINYAUTH_SESSION_EXPIRY:-86400}
+      - TINYAUTH_AUTH_LOGINMAXRETRIES=${TINYAUTH_LOGIN_MAX_RETRIES:-5}
+      - TINYAUTH_AUTH_LOGINTIMEOUT=${TINYAUTH_LOGIN_TIMEOUT:-300}
+      - TINYAUTH_AUTH_TRUSTEDPROXIES=172.16.0.0/12,10.0.0.0/8,192.168.0.0/16
+      - TINYAUTH_DATABASE_PATH=/data/tinyauth.db
+      - TINYAUTH_LABELPROVIDER=none
+      - TINYAUTH_ANALYTICS_ENABLED=false
+      - TINYAUTH_UI_TITLE=${TINYAUTH_UI_TITLE:-WeChat Login}
+    volumes:
+      - ./tinyauth:/data
+    networks:
+      - wechat_internal
+
+  wechat:
+    image: ${WECHAT_IMAGE:-ghcr.io/shen-chris/dsq-docker-wechat:v1.3}
+    container_name: dsq-docker-wechat
+    hostname: wechat
+    restart: unless-stopped
+    # 不向宿主机映射 3000/3001：强制所有访问经过 Nginx SSL + Tinyauth 认证网关
+    # 因此这里故意不设置 PASSWORD，避免与 Tinyauth 产生双重登录弹窗
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Asia/Shanghai}
+      - LC_ALL=zh_CN.UTF-8
+      - DISABLE_SUDO=${DISABLE_SUDO:-true}
+      - START_DOCKER=false
+      - NO_GAMEPAD=true
+      - AUTO_START_WECHAT=true
+      # --- D-Bus 微信通知转发（浏览器弹窗默认开启；Bark / Webhook 按需填写）---
+      - NOTIFY_ENABLED=${NOTIFY_ENABLED:-true}
+      - NOTIFY_BROWSER=${NOTIFY_BROWSER:-true}
+      - NOTIFY_HIDE_CONTENT=${NOTIFY_HIDE_CONTENT:-false}
+      - NOTIFY_BARK_URL=${NOTIFY_BARK_URL:-}
+      - NOTIFY_BARK_GROUP=${NOTIFY_BARK_GROUP:-WeChat}
+      - NOTIFY_WEBHOOK_URL=${NOTIFY_WEBHOOK_URL:-}
+      - NOTIFY_WEBHOOK_FORMAT=${NOTIFY_WEBHOOK_FORMAT:-json}
+      - NOTIFY_WEBHOOK_TOKEN=${NOTIFY_WEBHOOK_TOKEN:-}
+    volumes:
+      - ${WECHAT_CONFIG_DIR:-./wechat_config}:/config
+    shm_size: "4g"
+    networks:
+      - wechat_internal
+
+networks:
+  wechat_internal:
+    driver: bridge

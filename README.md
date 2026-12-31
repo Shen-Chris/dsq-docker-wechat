@@ -14,6 +14,7 @@ v1.3 基于 [LinuxServer Selkies (`ghcr.io/linuxserver/webtop:debian-xfce`)](htt
 | **4. 雾凇拼音每次重启都要手动初始化并调优先级** | 构建阶段锁定 `rime-ice` 具体 commit 并用 `rime_deployer --build` **预编译词库**到 `/defaults/rime-ice/build`；写入匹配的 `user.yaml` / `installation.yaml` 避免首次启动重复编译；预置 `fcitx5/profile`（`DefaultIM=rime`）与 `config`；首次启动 `cp -a` 初始化到 `/config/.local/share/fcitx5/rime`，重启容器不丢失词库与配置。 |
 | **5. 直接映射微信目录导致 `root` 权限冲突（Issue #4 / #7）** | 遵循 LinuxServer `PUID`/`PGID` 规范（不再在 Compose 中写死 `user: "1000:1000"`）；新增防符号链接的 `init-wechat-perms` 服务，按需修正核心配置及挂载目录属主（大目录默认只修顶层，可通过 `FIX_PERMS=all` 全量修复），并检测提示旧版残留悬空软链。 |
 | **6. 安全加固 & 自定义 `sudo` 密码** | 镜像默认启用**严格同源 WebSocket 校验**（`SELKIES_ALLOWED_ORIGINS=""`）并**关闭远程命令通道**（`SELKIES_COMMAND_ENABLED=false`），修复 `SELKIES_BASIC_AUTH_PASSWORD_FILE` 自动启用认证；支持 `SUDO_PASSWORD` / `SUDO_PASSWORD_FILE` / `SUDO_PASSWORD_HASH` 自定义 `sudo` 密码（启动后立即从 s6 环境变量清除），支持 `DISABLE_SUDO=true` 或 `HARDEN_DESKTOP=true` 禁用 `sudo`；推荐仅绑定 `127.0.0.1:3000` 供本机 Nginx HTTPS 反代或 SSH 隧道使用。 |
+| **7. 微信通知转发到外部** | 新增被动 D-Bus 监听桥接 `dsq-notify-bridge`（零 Hook 无封号风险），默认开启**浏览器系统弹窗 + 后台标签页标题闪烁**，同时可选接入 **Bark（iOS API V2）** 与 **Webhook（`json` / `wecom` / `feishu` / `dingtalk` / `ntfy`）**，支持隐私脱敏（`NOTIFY_HIDE_CONTENT=true`）。 |
 
 > **说明**：v1.3 起不再暴露 `5901`（VNC）和 `6901`（noVNC）端口，统一使用 **`3000`（HTTP，供 Nginx 反代 / SSH 隧道）** 与 **`3001`（HTTPS，自签名直连）**。如需继续使用旧版 VNC 客户端，请使用 `v1.1` / `main` 分支镜像。
 
@@ -185,7 +186,7 @@ server {
 仅靠容器内置 Basic Auth 暴露公网缺少 2FA 与防爆破保护。按安全性由高到低推荐：
 
 1. **零公网暴露（最安全）**：通过 **WireGuard / Tailscale / SSH 隧道**连入内网后再访问 `127.0.0.1:3000`，公网完全不开放登录入口。
-2. **公网浏览器直连推荐（Nginx `auth_request` + Authelia / Authentik）**：提供现代登录页、TOTP / Passkey 2FA、会话超时与防爆破；当容器仅绑定 `127.0.0.1:3000` 且已确认流量只能经过 Nginx 时，可不设 `PASSWORD` / `SELKIES_BASIC_AUTH_PASSWORD_FILE` 以免双重弹窗。
+2. **公网浏览器直连推荐（Nginx `auth_request` + Tinyauth v5 / Authelia）**：提供现代登录页、TOTP 2FA、会话超时与防爆破；当容器仅在内部网络且流量只能经过 Nginx 时，可不设 `PASSWORD` / `SELKIES_BASIC_AUTH_PASSWORD_FILE` 以免双重弹窗。**本仓库已内置一键部署模板：[deploy/nginx-tinyauth/](deploy/nginx-tinyauth/)**（`Nginx SSL + Tinyauth v5 + dsq-docker-wechat`，单 Compose 启动，微信与认证容器均不暴露宿主机端口）。
 3. **Cloudflare Access（Zero Trust）+ Tunnel**：无需暴露服务器公网端口和真实 IP，支持邮箱 OTP / SSO 登录，适合个人轻量化部署。
 4. **Nginx 双向 TLS（mTLS）**：校验客户端证书，适合固定 PC 办公设备（手机 iOS 安装/管理证书相对繁琐）。
 5. **仅用 Basic Auth 的最低加固底线**：必须启用 HTTPS + `SELKIES_BASIC_AUTH_PASSWORD_FILE` 独立强密码 + Nginx `limit_req` 限流 + Fail2Ban 自动封禁连续 `401` 的 IP + 容器开启 `DISABLE_SUDO=true`。
@@ -257,6 +258,28 @@ ssh -N -L 3000:127.0.0.1:3000 root@你的服务器IP
 sudo dpkg -i xxx.deb
 sudo apt-get install -f -y
 ```
+
+### 7. 微信通知转发到外部（浏览器弹窗 / Bark / Webhook）
+容器内置轻量被动 D-Bus 监听服务 `dsq-notify-bridge`（仅监听桌面 `org.freedesktop.Notifications.Notify` 事件，**不 Hook 微信客户端，无封号风险**），**默认开启浏览器系统弹窗与后台标签页标题闪烁**。
+
+- **浏览器弹窗**：首次在 **HTTPS**（或 `http://localhost`）下打开网页时，点击右下角「**开启微信弹窗**」或顶部 **`v` 工具栏 → 屏幕设置 → 消息通知** 授权即可；切走标签页时会同步闪烁 `【新消息(N)】` 标题。
+- **Bark（iOS 原生推送）/ Webhook**：按需在 `docker-compose.yml` 中配置以下环境变量（敏感值也支持 `*_FILE` Docker Secret 挂载）：
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `NOTIFY_ENABLED` | `true` | 总开关；设为 `false` 彻底关闭监听与浏览器轮询 |
+| `NOTIFY_BROWSER` | `true` | 是否向网页前端推送浏览器系统弹窗与标题闪烁事件 |
+| `NOTIFY_APPS` | `wechat,微信` | 按应用名/图标/desktop-entry 匹配过滤（逗号分隔，`*` 表示全部桌面通知） |
+| `NOTIFY_HIDE_CONTENT` | `false` | 设为 `true` 时脱敏为 `"微信 / 你收到一条新消息"`，防止锁屏或第三方通道泄露聊天内容 |
+| `NOTIFY_COOLDOWN` | `2` | 相同标题+正文去重冷却秒数（`0`–`300`） |
+| `NOTIFY_BARK_URL` | 空 | Bark 地址（如 `https://api.day.app/<device_key>` 或自建地址，自动转为 API V2 `POST /push` JSON 发送；也支持填 `https://.../push` 并配合 `NOTIFY_BARK_KEY`） |
+| `NOTIFY_BARK_GROUP` / `SOUND` / `LEVEL` | `WeChat` / 空 / `active` | Bark 分组、提示音与级别（`active` / `timeSensitive` / `passive` / `critical`） |
+| `NOTIFY_BARK_ICON` / `NOTIFY_BARK_CLICK_URL` | 空 | 可选：Bark 通知图标 URL 与点击跳转 URL |
+| `NOTIFY_WEBHOOK_URL` | 空 | 通用 Webhook 地址（支持 `http://` 与 `https://`） |
+| `NOTIFY_WEBHOOK_FORMAT` | `json` | 支持 `json` / `wecom`（企微）/ `feishu`（飞书）/ `dingtalk`（钉钉）/ `ntfy` |
+| `NOTIFY_WEBHOOK_TOKEN` | 空 | 可选：发送 `Authorization: Bearer <token>` |
+
+> **说明**：实际通知是否包含消息摘要取决于微信客户端自身的通知隐私设置；若仅希望收到“有新消息”提醒，请开启 `NOTIFY_HIDE_CONTENT=true`。
 
 ---
 

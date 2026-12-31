@@ -154,19 +154,47 @@ for legacy_link in "/config/.xwechat/All Users" "/config/.xwechat/xwechat_files"
 done
 
 # ==========================================================
-# Part C: Selkies Web Client Preset Generation (DISPLAY_PRESETS & SELKIES_WEB_ROOT)
+# Part C: Selkies Web Client Extensions (DISPLAY_PRESETS & Browser Notification Events)
 # ==========================================================
 WEB_ROOT_DIR="/usr/share/selkies/web"
 PRESETS_JSON="${WEB_ROOT_DIR}/dsq-presets.json"
+NOTIFY_EVENTS_JSON="${WEB_ROOT_DIR}/dsq-notify-events.json"
 
-if [ ! -f "${WEB_ROOT_DIR}/index.html" ] || ! grep -q "dsq-presets.js" "${WEB_ROOT_DIR}/index.html"; then
+presets_enabled="true"
+if [[ "${DISPLAY_PRESETS,,}" == "false" || "${DISPLAY_PRESETS,,}" == "off" || "${DISPLAY_PRESETS,,}" == "none" ]]; then
+  presets_enabled="false"
+fi
+
+browser_notify_enabled="true"
+if [[ "${NOTIFY_ENABLED,,}" == "false" || "${NOTIFY_ENABLED,,}" == "0" || "${NOTIFY_ENABLED,,}" == "off" || "${NOTIFY_ENABLED,,}" == "no" || "${NOTIFY_ENABLED,,}" == "none" ]]; then
+  browser_notify_enabled="false"
+elif [[ "${NOTIFY_BROWSER,,}" == "false" || "${NOTIFY_BROWSER,,}" == "0" || "${NOTIFY_BROWSER,,}" == "off" || "${NOTIFY_BROWSER,,}" == "no" || "${NOTIFY_BROWSER,,}" == "none" ]]; then
+  browser_notify_enabled="false"
+fi
+
+if [ ! -f "${WEB_ROOT_DIR}/index.html" ]; then
   echo "[init-wechat-perms] INFO: ${WEB_ROOT_DIR}/index.html not found; falling back to built-in Selkies web client."
-elif [[ "${DISPLAY_PRESETS,,}" == "false" || "${DISPLAY_PRESETS,,}" == "off" || "${DISPLAY_PRESETS,,}" == "none" ]]; then
-  printf '{"enabled":false,"presets":[]}\n' > "${PRESETS_JSON}"
-  chmod 0644 "${PRESETS_JSON}"
-  echo "[init-wechat-perms] DISPLAY_PRESETS disabled; using built-in Selkies web client."
 else
-  python3 - "${PRESETS_JSON}" <<'PY'
+  # Initialize browser notification event file (root-owned parent dir prevents abc from creating/renaming files).
+  if [[ "${browser_notify_enabled}" == "true" ]]; then
+    printf '{"enabled":true,"seq":0,"events":[]}\n' > "${NOTIFY_EVENTS_JSON}"
+    chown abc:abc "${NOTIFY_EVENTS_JSON}"
+    chmod 0644 "${NOTIFY_EVENTS_JSON}"
+  else
+    printf '{"enabled":false,"seq":0,"events":[]}\n' > "${NOTIFY_EVENTS_JSON}"
+    chown root:root "${NOTIFY_EVENTS_JSON}"
+    chmod 0644 "${NOTIFY_EVENTS_JSON}"
+  fi
+
+  if ! grep -q "dsq-presets.js" "${WEB_ROOT_DIR}/index.html"; then
+    presets_enabled="false"
+  fi
+  if [[ "${presets_enabled}" == "false" ]]; then
+    printf '{"enabled":false,"presets":[]}\n' > "${PRESETS_JSON}"
+    chmod 0644 "${PRESETS_JSON}"
+    echo "[init-wechat-perms] DISPLAY_PRESETS disabled."
+  else
+    python3 - "${PRESETS_JSON}" <<'PY'
 import json
 import os
 import re
@@ -307,9 +335,15 @@ os.chmod(tmp_path, 0o644)
 os.replace(tmp_path, out_path)
 print(f"[init-wechat-perms] Wrote {len(presets)} display preset(s) to {out_path}.")
 PY
-  if [ -z "${SELKIES_WEB_ROOT:-}" ]; then
-    printf '%s' "${WEB_ROOT_DIR}" > /run/s6/container_environment/SELKIES_WEB_ROOT
-    echo "[init-wechat-perms] Enabled SELKIES_WEB_ROOT=${WEB_ROOT_DIR} for console display presets."
+  fi
+
+  if [[ "${presets_enabled}" == "true" || "${browser_notify_enabled}" == "true" ]]; then
+    if [ -z "${SELKIES_WEB_ROOT:-}" ]; then
+      printf '%s' "${WEB_ROOT_DIR}" > /run/s6/container_environment/SELKIES_WEB_ROOT
+      echo "[init-wechat-perms] Enabled SELKIES_WEB_ROOT=${WEB_ROOT_DIR} (presets=${presets_enabled}, browser_notify=${browser_notify_enabled})."
+    fi
+  else
+    echo "[init-wechat-perms] Both DISPLAY_PRESETS and browser notifications disabled; using built-in Selkies web client."
   fi
 fi
 
