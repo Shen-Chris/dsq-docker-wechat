@@ -77,7 +77,7 @@ fi
 
 if [ -z "${PASS_VAL}" ]; then
   echo "[tinyauth-init] ERROR: 未找到 /data/users.txt 且未设置 AUTH_PASSWORD，无法初始化 Tinyauth 账号。" >&2
-  echo "[tinyauth-init] 请在 .env 中设置 AUTH_PASSWORD 后重新执行 docker compose up -d，或手动运行 ./init-user.sh。" >&2
+  echo "[tinyauth-init] 请在 .env 中设置 AUTH_PASSWORD 后重新执行 docker compose up -d，或手动运行 ./deploy/nginx-tinyauth/init-user.sh。" >&2
   exit 1
 fi
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DATA_DIR="${SCRIPT_DIR}/tinyauth"
+WORK_DIR="${PWD}"
+DATA_DIR="${TINYAUTH_DATA_DIR:-${WORK_DIR}/tinyauth}"
 USERS_FILE="${DATA_DIR}/users.txt"
 TMP_OUT="$(mktemp)"
 USERS_TMP=""
@@ -92,9 +92,9 @@ chmod 0600 "${USERS_TMP}"
 if [[ "$(id -u)" -eq 0 ]]; then
   target_uid="1000"
   target_gid="1000"
-  if [[ -f "${SCRIPT_DIR}/.env" ]]; then
-    env_uid="$(sed -n "s/^PUID=['\"]*\([0-9][0-9]*\)['\"]*.*/\1/p" "${SCRIPT_DIR}/.env" | head -n 1)"
-    env_gid="$(sed -n "s/^PGID=['\"]*\([0-9][0-9]*\)['\"]*.*/\1/p" "${SCRIPT_DIR}/.env" | head -n 1)"
+  if [[ -f "${WORK_DIR}/.env" ]]; then
+    env_uid="$(sed -n "s/^PUID=['\"]*\([0-9][0-9]*\)['\"]*.*/\1/p" "${WORK_DIR}/.env" | head -n 1)"
+    env_gid="$(sed -n "s/^PGID=['\"]*\([0-9][0-9]*\)['\"]*.*/\1/p" "${WORK_DIR}/.env" | head -n 1)"
     [[ -n "${env_uid}" ]] && target_uid="${env_uid}"
     [[ -n "${env_gid}" ]] && target_gid="${env_gid}"
   fi

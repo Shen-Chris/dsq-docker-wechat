@@ -1,7 +1,0 @@
-# 可选叠加文件：在保留公网 Nginx + Tinyauth 2FA 的同时，仅向宿主机 127.0.0.1 暴露 3000 端口供 SSH 隧道使用
-# 启用方式：在 .env 的 COMPOSE_FILE 末尾追加 :docker-compose.ssh.yml
-# 安全提醒：请严格保持 127.0.0.1 绑定（切勿改为 0.0.0.0 或局域网 IP），否则未设 PASSWORD 时将绕过 Tinyauth 认证。
-services:
-  wechat:
-    ports:
-      - "127.0.0.1:${SSH_LOCAL_PORT:-3000}:3000"

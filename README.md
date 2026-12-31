@@ -9,12 +9,12 @@ v1.3 基于 [LinuxServer Selkies (`ghcr.io/linuxserver/webtop:debian-xfce`)](htt
 - **版本亮点**：[v1.3 新功能 / 修复](#v13-新功能--修复)
 - **快速启动**：
   - [1. 获取镜像（拉取推荐）](#1-获取镜像) · [自构建镜像](#自构建镜像)
-  - [2. 配置文件（`docker-compose.yml` + `.env`）](#2-配置文件) · [公网一键栈 `.env.example`](deploy/nginx-tinyauth/.env.example)
+  - [2. 配置文件（唯一一套 `.env` + `docker-compose.yml`）](#2-配置文件) · [查看 `docker-compose.yml`](docker-compose.yml) · [查看 `.env.example`](.env.example)
   - [3. Nginx HTTPS 反向代理（重要）](#3-nginx-https-反向代理重要)
 - **连接方式**：
   - [两种主要访问方式与内外网同时访问](#连接方式)
   - [1. 内网加密访问（SSH 隧道免证书）](#1-内网加密访问ssh-隧道免证书)
-  - [2. 公网访问安全登录方案推荐](#2-公网访问安全登录方案推荐) · [Nginx SSL + Tinyauth 2FA 一键部署页](deploy/nginx-tinyauth/README.md)
+  - [2. 公网访问安全登录方案推荐](#2-公网访问安全登录方案推荐) · [网关安全与 2FA 说明](deploy/nginx-tinyauth/README.md)
 - **使用说明**：
   - [音频与麦克风](#1-开启音频与麦克风) · [控制台分辨率与预设](#2-控制台一键屏幕适配预设pc--手机-h5--平板--车机) · [大图标大顶栏预设](#3-桌面大图标--大顶栏预设display_presetpad)
   - [雾凇拼音（Rime-ice）](#4-使用雾凇拼音rime-ice) · [扩展安装软件](#5-扩展安装-qq--telegram-等软件) · [微信外部消息提醒](#6-微信通知转发到外部浏览器弹窗--bark--webhook)
@@ -52,154 +52,77 @@ docker pull ghcr.io/shen-chris/dsq-docker-wechat:v1.3
 
 ### 2. 配置文件
 
-> **重要：账号变量二选一，不要两套一起配！复制配置后请先确认以下必改项：**
->
-> - **方案 A：公网 HTTPS 或「公网 + 内网 SSH 同时访问」（推荐）**  
->   直接使用 [deploy/nginx-tinyauth/](deploy/nginx-tinyauth/README.md) 一键栈（内含 Nginx SSL + Tinyauth 2FA，可叠加 `docker-compose.ssh.yml`），**只需配置 `AUTH_USER` 与 `AUTH_PASSWORD`**（默认开启 `AUTH_ENABLE_TOTP=true`），**不要配 `CUSTOM_USER` / `PASSWORD`**（避免外网出现双重弹窗；内网 SSH 走 `127.0.0.1:3000` 由 SSH 本身提供强认证）。复制 [deploy/nginx-tinyauth/.env.example](deploy/nginx-tinyauth/.env.example) 为 `.env` 后必改：
->   - `WECHAT_DOMAIN`、`TINYAUTH_APPURL`（模式 1 另填 `AUTH_DOMAIN`；模式 2 另取消注释 `COMPOSE_FILE` 并填 `HTTPS_PORT` / `AUTH_HTTPS_PORT`）；
->   - `AUTH_USER`、`AUTH_PASSWORD`（**须 8–72 字节强密码**，初始化扫码绑定 2FA 后建议将 `.env` 中的 `AUTH_PASSWORD=` 留空）；
->   - `SSL_CERTS_DIR`（宿主机证书目录）与 `WECHAT_CONFIG_DIR`（微信数据持久化目录）；
->   - 如需同时用内网 SSH 隧道，在 `COMPOSE_FILE` 末尾追加 `:docker-compose.ssh.yml`；如需在容器内用 `sudo`，设 `DISABLE_SUDO=false` 并填 `SUDO_PASSWORD`。
-> - **方案 B：单容器模式（纯内网 / 纯 SSH 隧道 / 自备外部 Nginx 反代）**  
->   复制下方推荐的 `.env` 和 `docker-compose.yml` 到同一目录即可。**只需配置 `CUSTOM_USER` 与 `PASSWORD`**（LinuxServer Selkies 原生变量），**不用配 `AUTH_USER` / `AUTH_PASSWORD` / `AUTH_ENABLE_TOTP`**。复制后建议优先修改：
->   - `WECHAT_CONFIG_DIR`（宿主机持久化目录路径）、`PUID` / `PGID`（宿主机 `id -u` / `id -g`）；
->   - `CUSTOM_USER` 与 `PASSWORD`（下方给出初始体验密码 `WeChat_Init_2026!` 方便直接启动验证，**正式使用前务必修改为自己的强密码**；若前置 Authelia/Authentik 等 SSO 可将 `PASSWORD=` 留空）；
->   - `DISABLE_SUDO` / `SUDO_PASSWORD`（默认 `DISABLE_SUDO=true` 禁用 `sudo` 最安全；如需在容器内用 `sudo` 装软件，改为 `DISABLE_SUDO=false` 并修改 `SUDO_PASSWORD`）。
->
-> **其他注意**：
-> - 请勿设置 `user: "1000:1000"`，否则会跳过容器内的 `PUID`/`PGID` 映射、自定义 `sudo` 密码配置与目录权限修复。
-> - 若未设置 `SUDO_PASSWORD` / `SUDO_PASSWORD_FILE` / `SUDO_PASSWORD_HASH` 且未设置 `DISABLE_SUDO=true`，`abc` 将保持镜像默认的免密 `sudo`。
+整个仓库现在只有**唯一一套**根目录 [`docker-compose.yml`](docker-compose.yml) + [`.env.example`](.env.example)，**所有模式统一只配 `AUTH_USER`、`AUTH_PASSWORD`（以及可选的 `AUTH_ENABLE_TOTP`、`SUDO_PASSWORD`），无需再配 `CUSTOM_USER` / `PASSWORD`**，只需一条 `docker compose up -d` 启动。
 
-#### 推荐 `.env` 配置（单容器模式）
+| `COMPOSE_PROFILES` | 启动的服务 | 适用场景 | 登录与加密 |
+| --- | --- | --- | --- |
+| `standalone`（默认） | `wechat` | 纯内网 SSH 隧道 / 自备宿主机 Nginx | 自动将 `AUTH_USER` / `AUTH_PASSWORD` 映射给 Selkies Basic Auth |
+| **`gateway`（公网推荐）** | `nginx` + `tinyauth` + `wechat` | **公网 HTTPS + 内网 SSH 同时访问**（单域名双端口，只需一张单域名证书） | 外网走 Tinyauth + 2FA（Host-Only Cookie，无双重弹窗）；内网 SSH 走 `127.0.0.1:3000` |
+| `gateway-subdomain` | `nginx` + `tinyauth` + `wechat` | 双子域 `443` 端口（需泛域名证书或两张证书）+ 内网 SSH | 同上，Cookie 在父域名下共享 |
+
+> **下载配置并启动**（`gateway` 模式会挂载 `deploy/nginx-tinyauth/` 里的 Nginx 模板和初始化脚本，直接克隆仓库即可）：
+> ```bash
+> git clone -b v1.3 --depth 1 https://github.com/Shen-Chris/dsq-docker-wechat.git
+> cd dsq-docker-wechat
+> cp .env.example .env
+> chmod 600 .env
+> vim .env
+> ```
+> **复制 `.env` 后必改的变量**：
+> 1. `COMPOSE_PROFILES`：只用内网/自备 Nginx 保持 `standalone`；要 Docker 一键管公网 SSL + 2FA + 内网 SSH 改为 **`gateway`**（双子域 `443` 改 `gateway-subdomain`）。
+> 2. `AUTH_USER`、`AUTH_PASSWORD`：`.env.example` 内置了初始体验密码 `WeChat_Init_2026!`，**正式使用前务必改为 8–72 字节强密码**（含 `$` 请用单引号包裹）；`gateway` 模式首次扫码绑定 2FA 后建议留空 `AUTH_PASSWORD=` 再 `up -d`。
+> 3. `WECHAT_CONFIG_DIR`（宿主机持久化路径）及 `PUID` / `PGID`（宿主机 `id -u` / `id -g`）。
+> 4. 仅 `gateway` / `gateway-subdomain` 需改：`WECHAT_DOMAIN`、`TINYAUTH_APPURL`、`SSL_CERTS_DIR`（宿主机证书目录）；按需改 `HTTPS_PORT` / `AUTH_HTTPS_PORT`（或 `AUTH_DOMAIN`）。
+> 5. **可选**：`AUTH_ENABLE_TOTP`（默认 `true`）；如需在容器内用 `sudo` 装软件，设 `DISABLE_SUDO=false` 并填 `SUDO_PASSWORD`。
+>
+> **完整配置模板请直接查看**：[`.env.example`](.env.example) 与 [`docker-compose.yml`](docker-compose.yml)。
+
+常用 `.env` 核心字段预览：
 
 ```dotenv
-# 复制保存为 .env 并执行 chmod 600 .env
-# 以下带【请修改】标记的变量建议先改为自己的配置；初始密码仅供首次启动体验，正式使用前务必更换！
+COMPOSE_PROFILES=standalone               # 改为 gateway 可一键启用 Nginx SSL + Tinyauth 2FA + SSH 回环
+AUTH_USER=wechat
+AUTH_PASSWORD='WeChat_Init_2026!'         # 【请修改】8–72 字节强密码；含 $ 用单引号包裹
+AUTH_ENABLE_TOTP=true                     # 仅 gateway* 模式生效
+DISABLE_SUDO=true                         # 如需容器内 sudo，改 false 并填 SUDO_PASSWORD
+SUDO_PASSWORD=
 
-# 镜像与数据目录
-WECHAT_IMAGE=ghcr.io/shen-chris/dsq-docker-wechat:v1.3   # 自构建请改为 dsq-docker-wechat:v1.3
-WECHAT_CONFIG_DIR=./wechat_config                         # 【请修改】宿主机持久化目录路径
-PUID=1000                                                 # 改为宿主机 id -u
-PGID=1000                                                 # 改为宿主机 id -g
-TZ=Asia/Shanghai
-
-# 网页登录认证（仅单容器模式使用；公网 Nginx+Tinyauth 一键栈请勿使用这两个变量）
-CUSTOM_USER=wechat
-PASSWORD='WeChat_Init_2026!'                              # 【请修改】初始体验密码（含 $ 请用单引号包裹）；前置外部 SSO 时留空
-
-# 容器内 sudo 权限（默认禁用最安全；如需 sudo 装软件请改 DISABLE_SUDO=false 并修改 SUDO_PASSWORD）
-DISABLE_SUDO=true
-SUDO_PASSWORD='Sudo_Init_2026!'                           # 【请修改】仅在 DISABLE_SUDO=false 时生效
-
-# 端口映射与资源配置
-BIND_ADDR=127.0.0.1                                       # 默认仅本机回环（供 SSH 隧道或本机 Nginx 反代）
+WECHAT_CONFIG_DIR=./wechat_config         # 【请修改】宿主机持久化目录
+PUID=1000
+PGID=1000
+BIND_ADDR=127.0.0.1                       # 保持 127.0.0.1（gateway 模式下改为 0.0.0.0 会绕过 2FA）
 HTTP_PORT=3000
-SHM_SIZE=4g
 
-# 微信通知转发（浏览器弹窗默认开启；Bark / Webhook 按需取消注释）
-NOTIFY_ENABLED=true
-NOTIFY_BROWSER=true
-NOTIFY_AUDIO_TRIGGER=true
-NOTIFY_TRAY_FLASH=true
-NOTIFY_HIDE_CONTENT=false
-# NOTIFY_BARK_URL=https://api.day.app/your_device_key
-# NOTIFY_BARK_GROUP=WeChat
-# NOTIFY_WEBHOOK_URL=https://example.com/webhook
-# NOTIFY_WEBHOOK_FORMAT=json
-# NOTIFY_WEBHOOK_TOKEN=
+# 仅 gateway / gateway-subdomain 模式使用：
+WECHAT_DOMAIN=wechat.example.com
+HTTPS_PORT=8443
+AUTH_HTTPS_PORT=8444
+TINYAUTH_APPURL=https://wechat.example.com:8444
+SSL_CERTS_DIR=./certs
 ```
 
-#### 推荐 `docker-compose.yml`（单容器模式）
-
-```yaml
-services:
-  wechat:
-    image: ${WECHAT_IMAGE:-ghcr.io/shen-chris/dsq-docker-wechat:v1.3} # 自构建请改为 dsq-docker-wechat:v1.3
-    container_name: dsq-docker-wechat
-    hostname: wechat
-    # 默认启用 Docker seccomp 隔离；仅在个别旧内核/异常环境下按需取消注释
-    # security_opt:
-    #   - seccomp:unconfined
-    environment:
-      - PUID=${PUID:-1000}                          # 改为宿主机用户 UID（执行 id -u 查看）
-      - PGID=${PGID:-1000}                          # 改为宿主机用户 GID（执行 id -g 查看）
-      - TZ=${TZ:-Asia/Shanghai}
-      - LC_ALL=zh_CN.UTF-8
-      # --- 网页登录认证（来自 .env；若前置 Authelia/Authentik 等 SSO 可将 PASSWORD 留空）---
-      - CUSTOM_USER=${CUSTOM_USER:-wechat}
-      - PASSWORD=${PASSWORD:-}
-      # 更推荐用 Docker Secret 文件替代明文环境变量（镜像会自动开启 Basic Auth 并配合 CUSTOM_USER；
-      # 请确保挂载文件对 PUID/PGID 可读，如 Compose secrets 或 chmod 0440 并设置对应属组）：
-      # - SELKIES_BASIC_AUTH_PASSWORD_FILE=/run/secrets/web_password
-      # --- 自定义 sudo 密码（优先级：DISABLE_SUDO/HARDEN_DESKTOP > SUDO_PASSWORD_FILE > SUDO_PASSWORD > SUDO_PASSWORD_HASH）---
-      - DISABLE_SUDO=${DISABLE_SUDO:-true}          # 默认禁用 sudo（日常仅跑微信推荐开启）
-      - SUDO_PASSWORD=${SUDO_PASSWORD:-}            # 仅在 DISABLE_SUDO=false 时生效（启动后自动从 s6 环境变量清除）
-      # - SUDO_PASSWORD_FILE=/run/secrets/sudo_password
-      # - SUDO_PASSWORD_HASH=$$y$$...               # 已加密的 shadow 哈希（Compose 中 $ 需写成 $$）
-      # --- 安全与功能开关 ---
-      # 镜像默认 SELKIES_ALLOWED_ORIGINS=""（严格同源校验）并关闭 SELKIES_COMMAND_ENABLED=false（禁用 WS 远程命令）；
-      # 生产环境切勿设为 "*"！仅在跨域嵌入或特殊反代场景下按逗号分隔显式指定允许来源：
-      # - SELKIES_ALLOWED_ORIGINS=https://wechat.example.com,http://localhost:3000
-      - START_DOCKER=false                          # 关闭容器内 Docker-in-Docker
-      - NO_GAMEPAD=true                             # 禁用不需要的虚拟手柄
-      - AUTO_START_WECHAT=true                      # 设为 false 可仅启动 XFCE 桌面
-      # --- 微信通知转发（来自 .env）---
-      - NOTIFY_ENABLED=${NOTIFY_ENABLED:-true}
-      - NOTIFY_BROWSER=${NOTIFY_BROWSER:-true}
-      - NOTIFY_AUDIO_TRIGGER=${NOTIFY_AUDIO_TRIGGER:-true}
-      - NOTIFY_TRAY_FLASH=${NOTIFY_TRAY_FLASH:-true}
-      - NOTIFY_HIDE_CONTENT=${NOTIFY_HIDE_CONTENT:-false}
-      - NOTIFY_BARK_URL=${NOTIFY_BARK_URL:-}
-      - NOTIFY_BARK_GROUP=${NOTIFY_BARK_GROUP:-WeChat}
-      - NOTIFY_WEBHOOK_URL=${NOTIFY_WEBHOOK_URL:-}
-      - NOTIFY_WEBHOOK_FORMAT=${NOTIFY_WEBHOOK_FORMAT:-json}
-      - NOTIFY_WEBHOOK_TOKEN=${NOTIFY_WEBHOOK_TOKEN:-}
-      # --- 可选攻击面裁剪（按需取消注释）---
-      # - NO_WEBCAM=true                            # 禁用虚拟摄像头
-      # - SELKIES_PRINTING_ENABLED=false            # 禁用虚拟打印队列
-      # - SELKIES_UI_SIDEBAR_SHOW_APPS=false        # 隐藏菜单里的“安装和管理应用程序”入口
-      # - SELKIES_ENABLE_SHARING=false              # 关闭多端并存（新设备打开时直接接管主画面）
-      # --- 显示与控制台预设（均已内置合理默认值，按需取消注释覆盖）---
-      # - DISPLAY_PRESET=pad                        # 设为 pad 启用大桌面图标(76px)与大顶栏(38px)外观预设
-      # - DESKTOP_ICON_SIZE=76                      # 可选：单独覆盖桌面图标大小（16-192）
-      # - PANEL_SIZE=38                             # 可选：单独覆盖顶栏高度（16-128）
-      # - PANEL_ICON_SIZE=24                        # 可选：单独覆盖顶栏图标大小（0-128）
-      # - DISPLAY_PRESETS=PC自适应:auto:96,手机/Pad宽屏:1366x768:96:scale,小屏微信预览:1024x640:96:scale,大屏幕:1920x1080:96:scale
-      # - DISPLAY_PRESETS=off                       # 设为 off 可关闭控制台一键预设按钮并回退内置前端
-      # - SELKIES_MICROPHONE_ENABLED=true           # 镜像已默认开启，如需彻底关闭请改为 false
-      # - SELKIES_MICROPHONE_ON_START=demand        # 镜像已默认按需唤起（录音时自动请求权限）
-      # - FIX_PERMS=all                             # 仅在迁移后大目录内部存在大量权限错乱时临时开启一次
-    volumes:
-      # 推荐：统一持久化 /config（包含微信数据、桌面配置、雾凇拼音词库与配置）
-      - ${WECHAT_CONFIG_DIR:-./wechat_config}:/config
-      # 可选：单独直接映射微信数据/文件/下载目录（注意 LC_ALL=zh_CN.UTF-8 时实际目录为 /config/文档/xwechat_files）
-      # - /path/to/xwechat:/config/.xwechat
-      # - /path/to/xwechat_files:/config/文档/xwechat_files
-      # - /path/to/downloads:/config/下载
-    ports:
-      # 推荐仅绑定本机回环给 Nginx HTTPS 反代或直连/ProxyJump SSH 隧道使用，避免绕过 TLS 明文暴露
-      - "${BIND_ADDR:-127.0.0.1}:${HTTP_PORT:-3000}:3000"
-      # 若通过内网跳板机直接转发（不使用 ssh -J ProxyJump），请将 .env 中 BIND_ADDR 改为宿主机局域网 IP，
-      # 并配合宿主机防火墙仅放行跳板机 IP。
-      # 如仅在内网直连测试，可改为：
-      # - "3000:3000"
-      # - "3001:3001" # HTTPS（自签名证书）
-    shm_size: "${SHM_SIZE:-4g}"
-    restart: unless-stopped
-```
-
-启动容器：
+启动容器（以及切换模式）：
 
 ```bash
-chmod 600 .env
+# 首次启动或修改 .env 后
 docker compose up -d
+
+# 如需切换 COMPOSE_PROFILES 模式
+docker compose --profile '*' down && docker compose up -d
+```
+
+若开启了 `gateway` / `gateway-subdomain` 且 `AUTH_ENABLE_TOTP=true`，首次启动后扫码绑定 2FA 并删除临时文件：
+
+```bash
+cat ./tinyauth/totp-setup.txt
+rm -f ./tinyauth/totp-setup.txt
 ```
 
 ### 3. Nginx HTTPS 反向代理（重要）
 
 > **浏览器安全上下文要求**：现代浏览器仅在 **HTTPS**（或 `localhost`）下开放 **麦克风采集（`getUserMedia`）** 与 **系统剪贴板 API**。通过域名访问时请务必在 Nginx 上启用 SSL，并将流量反代至容器的 **HTTP `3000` 端口**（避免双重 TLS）。
 >
-> 如需开箱即用的 Nginx SSL + Tinyauth 2FA 一键栈（无需手写 Nginx 配置），请见下方 [连接方式](#连接方式) 或 [deploy/nginx-tinyauth/](deploy/nginx-tinyauth/README.md)。
+> 若使用 `COMPOSE_PROFILES=gateway`（见上文），Nginx + Tinyauth 2FA 已自动内置，**无需手动配置**。以下片段仅供**宿主机已有 Nginx** 的 `standalone` 用户参考：
 
 ```nginx
 # 放在 http {} 块内，确保仅对 WebSocket 升级请求设置 Connection: upgrade
@@ -246,23 +169,23 @@ server {
 }
 ```
 
-如需挂载在子路径（如 `https://example.com/wechat/`），请在容器环境变量中加入 `- SUBFOLDER=/wechat/`，并将 Nginx 改为 `location /wechat/ { proxy_pass http://127.0.0.1:3000/wechat/; ... }`。
+如需挂载在子路径（如 `https://example.com/wechat/`），请在容器环境变量中加入 `SUBFOLDER: /wechat/`，并将 Nginx 改为 `location /wechat/ { proxy_pass http://127.0.0.1:3000/wechat/; ... }`。
 
 ---
 
 ## 连接方式
 
-本项目主要有**两种使用方式**，也支持在**同一套容器栈**里同时开启：
+本项目主要有**两种使用方式**，且只需根目录同一套 [`docker-compose.yml`](docker-compose.yml) 即可同时开启：
 
-| 连接方式 | 适用场景 | 加密与认证 | 访问地址 | 需要配置的账号变量 |
+| 连接方式 | 适用场景 | 加密与认证 | 访问地址 | `COMPOSE_PROFILES` |
 | --- | --- | --- | --- | --- |
-| **1. 内网加密访问（SSH 隧道）** | 公司/家庭内网电脑办公，防监听且免自签证书警告 | SSH 强认证 + 仅绑定 `127.0.0.1:3000` | `http://localhost:3000` | 单容器模式配 `CUSTOM_USER` / `PASSWORD`；与公网一键栈共用时**免重复配** |
-| **2. 公网 HTTPS 访问（Nginx SSL + Tinyauth 2FA）** | 手机 H5 / 平板 / 车机 / 外出公网访问 | TLS 1.2/1.3 + Tinyauth bcrypt + TOTP 2FA + 防爆破限流 + `auth_net` 内网隔离 | `https://你的域名[:端口]` | 仅配 `AUTH_USER` / `AUTH_PASSWORD`（默认 `AUTH_ENABLE_TOTP=true`） |
-| **3. 内外网同时访问（推荐组合）** | 电脑内网走 SSH、外出/手机走公网 HTTPS | 同一套 [deploy/nginx-tinyauth/](deploy/nginx-tinyauth/README.md) 栈叠加 `docker-compose.ssh.yml` | 外网 `https://你的域名[:端口]` + 内网 `http://localhost:3000` | **全局只配 `AUTH_USER` / `AUTH_PASSWORD`**（不配 `CUSTOM_USER` / `PASSWORD`，无双重弹窗） |
+| **1. 内网加密访问（SSH 隧道）** | 公司/家庭内网电脑办公，防监听且免自签证书警告 | SSH 强认证 + 仅绑定 `127.0.0.1:3000` | `http://localhost:3000` | `standalone`（或与公网模式共用） |
+| **2. 公网 HTTPS 访问（Nginx SSL + Tinyauth 2FA）** | 手机 H5 / 平板 / 车机 / 外出公网访问 | TLS 1.2/1.3 + Tinyauth bcrypt + TOTP 2FA + 防爆破限流 + `auth_net` 隔离 | `https://你的域名[:端口]` | `gateway` / `gateway-subdomain` |
+| **3. 内外网同时访问（推荐）** | 电脑内网走 SSH、外出/手机走公网 HTTPS | 同一套配置、**只配 `AUTH_USER` / `AUTH_PASSWORD` 这一对** | 外网 `https://你的域名[:端口]` + 内网 `http://localhost:3000` | `gateway` / `gateway-subdomain`（默认已同时开放 `127.0.0.1:3000`） |
 
 ### 1. 内网加密访问（SSH 隧道免证书）
 
-若服务器仅在 `docker-compose.yml` 中映射了 `127.0.0.1:3000:3000`（或在 `deploy/nginx-tinyauth/.env` 中叠加了 `:docker-compose.ssh.yml`），可在公司电脑终端建立 SSH 加密隧道（防内网监听、免自签名证书警告）：
+容器默认仅映射 `127.0.0.1:3000:3000`，可在公司电脑终端建立 SSH 加密隧道（防内网监听、免自签名证书警告）：
 
 ```bash
 # 直连微信宿主机（容器保持 127.0.0.1:3000:3000）
@@ -278,23 +201,23 @@ ssh -N -L 3000:127.0.0.1:3000 root@你的服务器IP
   ```bash
   ssh -N -L 3000:微信宿主机局域网IP:3000 user@跳板机IP
   ```
-  此时 `docker-compose.yml` 的 `ports`（或单容器 `.env` 中的 `BIND_ADDR`）需改为绑定该宿主机局域网 IP（如 `"192.168.1.10:3000:3000"`），并用宿主机防火墙（`ufw` / `firewalld` / `iptables`）**仅放行跳板机 IP** 访问 `3000` 端口（跳板机至宿主机段为内网明文 HTTP，安全性低于方式 A）。
+  此时需将 `.env` 中的 `BIND_ADDR` 改为该宿主机局域网 IP（如 `192.168.1.10`），并用宿主机防火墙（`ufw` / `firewalld` / `iptables`）**仅放行跳板机 IP** 访问 `3000` 端口（跳板机至宿主机段为内网明文 HTTP，安全性低于方式 A）。
 
 随后浏览器访问 `http://localhost:3000` 即可完整使用音频、麦克风和中文剪贴板。
 
-> **内外网共用说明**：使用 `deploy/nginx-tinyauth/` 叠加 `docker-compose.ssh.yml` 时，`wechat` 容器故意不设置 `CUSTOM_USER` / `PASSWORD`，避免外网经 Tinyauth 登录后再次弹出 Basic Auth 密码框；SSH 本身已提供强认证，请保持 `127.0.0.1:3000:3000` 仅限本机访问（切勿无防火墙直接绑到 `0.0.0.0` 或整个局域网）。
+> **内外网共用说明**：在 `gateway` / `gateway-subdomain` 模式下，`wechat-gateway` 故意不注入 Basic Auth 密码，避免外网经 Tinyauth 登录后再次弹出密码框；SSH 本身已提供强认证，请保持 `BIND_ADDR=127.0.0.1` 仅限本机访问（切勿无防火墙绑到 `0.0.0.0`）。
 
-> **提示**：修改 `docker-compose.yml` 或 `.env` 里的环境变量与 `ports` 后，请务必执行 **`docker compose up -d`**（`docker restart` 不会重新读取新配置）。
+> **提示**：修改 `docker-compose.yml` 或 `.env` 后，请务必执行 **`docker compose up -d`**（`docker restart` 不会重新读取新配置）。
 
 ### 2. 公网访问安全登录方案推荐
 
 仅靠容器内置 Basic Auth 暴露公网缺少 2FA 与防爆破保护。按安全性由高到低推荐：
 
 1. **零公网暴露（最安全）**：通过 **WireGuard / Tailscale / SSH 隧道**连入内网后再访问 `127.0.0.1:3000`，公网完全不开放登录入口。
-2. **公网浏览器直连推荐（Nginx `auth_request` + Tinyauth v5 / Authelia）**：提供现代登录页、TOTP 2FA、会话超时与防爆破；当容器仅在内部网络且流量只能经过 Nginx 时，可不设 `PASSWORD` / `SELKIES_BASIC_AUTH_PASSWORD_FILE` 以免双重弹窗。**本仓库已内置一键部署模板：[deploy/nginx-tinyauth/](deploy/nginx-tinyauth/README.md)**（`Nginx SSL + Tinyauth v5 + dsq-docker-wechat`，改完 `.env` 后一条 `docker compose up -d` 自动根据 `AUTH_USER`/`AUTH_PASSWORD`/`AUTH_ENABLE_TOTP` 初始化账号与 2FA，支持 `SSL_CERTS_DIR` 直挂宿主机证书目录、**同端口不同子域**与**同域名不同端口**双模式，并可叠加 `docker-compose.ssh.yml` 仅在 `127.0.0.1` 保留 SSH 隧道）。
+2. **公网浏览器直连推荐（本仓库内置 `COMPOSE_PROFILES=gateway`）**：根目录 [`docker-compose.yml`](docker-compose.yml) 已集成 **Nginx SSL + Tinyauth v5 + TOTP 2FA + `auth_net` 内网隔离**，改完 `.env` 一条 `docker compose up -d` 即可启动，详见 [deploy/nginx-tinyauth/README.md](deploy/nginx-tinyauth/README.md)。
 3. **Cloudflare Access（Zero Trust）+ Tunnel**：无需暴露服务器公网端口和真实 IP，支持邮箱 OTP / SSO 登录，适合个人轻量化部署。
 4. **Nginx 双向 TLS（mTLS）**：校验客户端证书，适合固定 PC 办公设备（手机 iOS 安装/管理证书相对繁琐）。
-5. **仅用 Basic Auth 的最低加固底线**：必须启用 HTTPS + `SELKIES_BASIC_AUTH_PASSWORD_FILE` 独立强密码 + Nginx `limit_req` 限流 + Fail2Ban 自动封禁连续 `401` 的 IP + 容器开启 `DISABLE_SUDO=true`。
+5. **仅用 Basic Auth 的最低加固底线**：必须启用 HTTPS + 独立强密码（或 `SELKIES_BASIC_AUTH_PASSWORD_FILE`）+ Nginx `limit_req` 限流 + Fail2Ban 自动封禁连续 `401` 的 IP + 容器开启 `DISABLE_SUDO=true`。
 
 ---
 
@@ -313,17 +236,17 @@ ssh -N -L 3000:127.0.0.1:3000 root@你的服务器IP
 - **小屏微信预览**（`1024×640`）：适合小窗或低带宽快速浏览消息；
 - **大屏幕**（`1920×1080`）：大屏高清固定比例输出。
 
-如需自定义预设按钮，可在 `docker-compose.yml` 设置 `DISPLAY_PRESETS`（格式：`名称:auto[:DPI]` 或 `名称:宽x高[:DPI[:scale|exact]]`，多项用英文逗号分隔；设为 `off` 可关闭预设按钮并回退内置前端）：
+如需自定义预设按钮，可在 `docker-compose.yml` 的 `x-wechat-env` 中添加 `DISPLAY_PRESETS`（格式：`名称:auto[:DPI]` 或 `名称:宽x高[:DPI[:scale|exact]]`，多项用英文逗号分隔；设为 `off` 可关闭预设按钮并回退内置前端）：
 
 ```yaml
-- "DISPLAY_PRESETS=PC自适应:auto:96,手机/Pad宽屏:1366x768:96:scale,小屏微信预览:1024x640:96:scale,大屏幕:1920x1080:96:scale"
+DISPLAY_PRESETS: "PC自适应:auto:96,手机/Pad宽屏:1366x768:96:scale,小屏微信预览:1024x640:96:scale,大屏幕:1920x1080:96:scale"
 ```
 
 ### 3. 桌面大图标 / 大顶栏预设（`DISPLAY_PRESET=pad`）
-新容器默认已将顶栏高度调整为 `32px`（图标 `20px`）以避免高 DPI 下时间文字重叠。如需类似 PadOS 的大图标/大顶栏桌面，可在 `docker-compose.yml` 中添加：
+新容器默认已将顶栏高度调整为 `32px`（图标 `20px`）以避免高 DPI 下时间文字重叠。如需类似 PadOS 的大图标/大顶栏桌面，可在 `docker-compose.yml` 的 `x-wechat-env` 中添加：
 
 ```yaml
-- "DISPLAY_PRESET=pad" # 桌面图标 76px、顶栏 38px、顶栏图标 24px
+DISPLAY_PRESET: pad # 桌面图标 76px、顶栏 38px、顶栏图标 24px
 ```
 
 也可通过 `DESKTOP_ICON_SIZE`、`PANEL_SIZE`、`PANEL_ICON_SIZE` 单独覆盖。**未设置这些变量时不会覆盖你在桌面里手动修改过的配置。**
@@ -348,7 +271,7 @@ sudo apt-get install -f -y
 - **PulseAudio 提示音**（`NOTIFY_AUDIO_TRIGGER`）：精确匹配 `wechat` 进程播放提示音（不误报小程序与视频播放），在浏览器切后台、微信保持窗口打开/聚焦时同样可靠触发。
 
 - **浏览器弹窗**：首次在 **HTTPS**（或 `http://localhost`）下打开网页时，点击右下角「**开启微信弹窗**」或顶部 **`v` 工具栏 → 屏幕设置 → 消息通知** 授权即可；切走标签页时会同步闪烁 `【新消息(N)】` 标题。
-- **Bark（iOS 原生推送）/ Webhook**：按需在 `.env` / `docker-compose.yml` 中配置以下环境变量（敏感值也支持 `*_FILE` Docker Secret 挂载）：
+- **Bark（iOS 原生推送）/ Webhook**：按需在 `.env` 中配置以下环境变量（敏感值也支持 `*_FILE` Docker Secret 挂载）：
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -385,7 +308,7 @@ sudo apt-get install -f -y
    ls -la /path/xwechat
    # 若为指向不存在路径的软链，按需删除（不要误删真实目录）
    ```
-2. 为 `v1.3` 新建一个**空的** `/path/new_config` 挂载到 `/config`，同时保留原微信子目录直接映射：
+2. 为 `v1.3` 新建一个**空的** `/path/new_config` 挂载到 `/config`，同时在 `docker-compose.yml` 的 `x-wechat-base.volumes` 保留原微信子目录直接映射：
    ```yaml
    volumes:
      - /path/new_config:/config
@@ -400,7 +323,7 @@ sudo apt-get install -f -y
 - 若旧容器未挂载 `/headless/.xwechat`：只需备份后将宿主机原 `xwechat_files` 目录挂载到 `/config/文档/xwechat_files` 即可（`/config` 用全新空目录）。
 - 若同时带出了旧 `.xwechat`（其加密的 `global_config` 记录了 `/wechat_data/...` 绝对路径）：请在新 Compose 中**保留原 `/path/wechat_data:/wechat_data` 挂载**，或在重新登录后手动修改存储位置。
 
-若迁移后宿主机旧目录内存在历史 `root` 属主子文件导致读写失败，可临时添加 `- FIX_PERMS=all` 启动一次完成递归修复，随后移除该变量。
+若迁移后宿主机旧目录内存在历史 `root` 属主子文件导致读写失败，可临时添加 `FIX_PERMS: all` 启动一次完成递归修复，随后移除该变量。
 
 ---
 
@@ -435,7 +358,7 @@ PROXY_URL=http://127.0.0.1:7890 ./buildImagesWithProxy.sh
 - **访问网页黑屏或无法连接**：检查 Nginx 是否配置了 `map $http_upgrade $connection_upgrade` 正确透传 WebSocket，确认关闭了 `proxy_buffering`，并检查 `SELKIES_ALLOWED_ORIGINS` 是否与实际访问的 `https://域名` 完全一致（含协议与端口）。
 - **无法使用麦克风或剪贴板**：确认是通过 `https://`（或 `http://localhost`）访问，且浏览器未拒绝麦克风/剪贴板权限。
 - **微信未自启或需手动重启**：检查桌面是否有“微信”快捷方式，或在终端执行 `/usr/local/bin/wechat-launch`。
-- **安全提醒**：请务必设置强登录密码（公网一键栈用 `AUTH_PASSWORD` + 2FA，单容器模式用 `PASSWORD` 或 `SELKIES_BASIC_AUTH_PASSWORD_FILE`）并保持 `DISABLE_SUDO=true`（或设置自定义 `SUDO_PASSWORD`），并通过 HTTPS 反代（建议配合 Tinyauth / Authelia / VPN）访问，勿将未加密 HTTP `3000` 直接暴露到公网。
+- **安全提醒**：请务必修改 `.env` 中的 `AUTH_PASSWORD` 为强密码（公网推荐 `COMPOSE_PROFILES=gateway` 开启 2FA）并保持 `DISABLE_SUDO=true`（或设置自定义 `SUDO_PASSWORD`），勿将未加密 HTTP `3000` 直接暴露到公网。
 
 ---
 
