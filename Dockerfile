@@ -15,13 +15,16 @@ LABEL org.opencontainers.image.description="dsq-docker-wechat v1.3 版本更新\
 - 默认顶部悬浮工具栏与控制台一键屏幕适配预设按钮（PC 自适应 / 手机Pad 宽屏 / 小屏微信预览 / 大屏幕，支持 DISPLAY_PRESETS 自定义）\n\
 - 优化默认光标尺寸与安全 DPI 范围，支持 DISPLAY_PRESET=pad 大图标大顶栏外观预设\n\
 - 预装并预编译雾凇拼音（Fcitx5 + Rime-ice，锁定 commit 避免供应链漂移），启动即用\n\
-- 支持 SUDO_PASSWORD / SUDO_PASSWORD_FILE / SUDO_PASSWORD_HASH 自定义 sudo 密码\n\
+- 默认启用严格同源 WebSocket 校验、关闭远程命令通道，并修复 SELKIES_BASIC_AUTH_PASSWORD_FILE 自动启用认证\n\
+- 支持 SUDO_PASSWORD / SUDO_PASSWORD_FILE / SUDO_PASSWORD_HASH 自定义 sudo 密码与 DISABLE_SUDO 禁用\n\
 - 采用 PUID/PGID 与防符号链接的 s6 启动权限修复，兼容 /config 及子目录直接挂载\n\
 有问题请提交 issue: https://github.com/Shen-Chris/dsq-docker-wechat"
 # ----------------------------------
 
 ENV TITLE="dsq-docker-wechat" \
     PIXELFLUX_WAYLAND="false" \
+    SELKIES_ALLOWED_ORIGINS="" \
+    SELKIES_COMMAND_ENABLED="false" \
     SELKIES_MICROPHONE_ENABLED="true" \
     SELKIES_MICROPHONE_ON_START="demand" \
     SELKIES_UI_LAYOUT="wish,default,edge" \

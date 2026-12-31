@@ -13,7 +13,7 @@ v1.3 基于 [LinuxServer Selkies (`ghcr.io/linuxserver/webtop:debian-xfce`)](htt
 | **3. 多端显示适配与控制面板体验** | 默认顶部悬浮工具栏（`SELKIES_UI_LAYOUT=wish,default,edge`），内置**一键屏幕适配预设按钮**（`PC 自适应` / `手机/Pad 宽屏 1366×768` / `小屏微信预览 1024×640` / `大屏幕 1920×1080`，可通过 `DISPLAY_PRESETS` 自定义）；默认安全 DPI 范围 `96,120,144` 防止 iPhone 3x 屏将桌面拉到 `288 DPI`；默认光标尺寸 `20` 且关闭浏览器 CSS 光标防偏移；支持 `DISPLAY_PRESET=pad` 大图标大顶栏外观预设。 |
 | **4. 雾凇拼音每次重启都要手动初始化并调优先级** | 构建阶段锁定 `rime-ice` 具体 commit 并用 `rime_deployer --build` **预编译词库**到 `/defaults/rime-ice/build`；写入匹配的 `user.yaml` / `installation.yaml` 避免首次启动重复编译；预置 `fcitx5/profile`（`DefaultIM=rime`）与 `config`；首次启动 `cp -a` 初始化到 `/config/.local/share/fcitx5/rime`，重启容器不丢失词库与配置。 |
 | **5. 直接映射微信目录导致 `root` 权限冲突（Issue #4 / #7）** | 遵循 LinuxServer `PUID`/`PGID` 规范（不再在 Compose 中写死 `user: "1000:1000"`）；新增防符号链接的 `init-wechat-perms` 服务，按需修正核心配置及挂载目录属主（大目录默认只修顶层，可通过 `FIX_PERMS=all` 全量修复），并检测提示旧版残留悬空软链。 |
-| **6. 安全加固 & 自定义 `sudo` 密码** | 支持 `SUDO_PASSWORD` / `SUDO_PASSWORD_FILE` / `SUDO_PASSWORD_HASH` 为 `abc` 设置自定义 `sudo` 密码（启动后立即从 s6 环境变量清除），也支持 `DISABLE_SUDO=true` 完全禁用 `sudo`；推荐仅绑定 `127.0.0.1:3000` 供本机 Nginx HTTPS 反代或 SSH 隧道使用，并支持 `SELKIES_ALLOWED_ORIGINS` 防跨站 WebSocket 劫持。 |
+| **6. 安全加固 & 自定义 `sudo` 密码** | 镜像默认启用**严格同源 WebSocket 校验**（`SELKIES_ALLOWED_ORIGINS=""`）并**关闭远程命令通道**（`SELKIES_COMMAND_ENABLED=false`），修复 `SELKIES_BASIC_AUTH_PASSWORD_FILE` 自动启用认证；支持 `SUDO_PASSWORD` / `SUDO_PASSWORD_FILE` / `SUDO_PASSWORD_HASH` 自定义 `sudo` 密码（启动后立即从 s6 环境变量清除），支持 `DISABLE_SUDO=true` 或 `HARDEN_DESKTOP=true` 禁用 `sudo`；推荐仅绑定 `127.0.0.1:3000` 供本机 Nginx HTTPS 反代或 SSH 隧道使用。 |
 
 > **说明**：v1.3 起不再暴露 `5901`（VNC）和 `6901`（noVNC）端口，统一使用 **`3000`（HTTP，供 Nginx 反代 / SSH 隧道）** 与 **`3001`（HTTPS，自签名直连）**。如需继续使用旧版 VNC 客户端，请使用 `v1.1` / `main` 分支镜像。
 
@@ -46,7 +46,7 @@ USE_CN_MIRROR=true ./buildImagesLocal.sh
 
 ```bash
 chmod +x buildImagesWithProxy.sh
-PROXY_URL=http://192.168.1.254:7890 ./buildImagesWithProxy.sh
+PROXY_URL=http://127.0.0.1:7890 ./buildImagesWithProxy.sh
 ```
 
 ### 3. `docker-compose.yml`
@@ -69,23 +69,29 @@ services:
       - PGID=1000                          # 改为宿主机用户 GID（执行 id -g 查看）
       - TZ=Asia/Shanghai
       - LC_ALL=zh_CN.UTF-8
-      # --- 网页登录认证（强烈建议设置强密码）---
+      # --- 网页登录认证（强烈建议设置强密码；若前置 Authelia/Authentik 等 SSO 可全部留空）---
       - CUSTOM_USER=wechat
       - PASSWORD=your_strong_web_password
-      # 更推荐用 Docker Secret 文件替代明文环境变量：
+      # 更推荐用 Docker Secret 文件替代明文环境变量（镜像会自动开启 Basic Auth 并配合 CUSTOM_USER；
+      # 请确保挂载文件对 PUID/PGID 可读，如 Compose secrets 或 chmod 0440 并设置对应属组）：
       # - SELKIES_BASIC_AUTH_PASSWORD_FILE=/run/secrets/web_password
-      # --- 自定义 sudo 密码（优先级：DISABLE_SUDO > SUDO_PASSWORD_FILE > SUDO_PASSWORD > SUDO_PASSWORD_HASH）---
+      # --- 自定义 sudo 密码（优先级：DISABLE_SUDO/HARDEN_DESKTOP > SUDO_PASSWORD_FILE > SUDO_PASSWORD > SUDO_PASSWORD_HASH）---
       - SUDO_PASSWORD=your_strong_sudo_password
       # - SUDO_PASSWORD_FILE=/run/secrets/sudo_password
       # - SUDO_PASSWORD_HASH=$$y$$...      # 已加密的 shadow 哈希（Compose 中 $ 需写成 $$）
-      # - DISABLE_SUDO=true                # 取消注释可彻底禁用 sudo
+      # - DISABLE_SUDO=true                # 取消注释可彻底禁用 sudo（日常仅跑微信推荐开启）
       # --- 安全与功能开关 ---
-      # 默认留空即启用严格同源校验，同时兼容 HTTPS 反代域名与 http://localhost:3000 SSH 隧道；
-      # 如需显式限制来源，可取消注释并按逗号分隔填写：
+      # 镜像默认 SELKIES_ALLOWED_ORIGINS=""（严格同源校验）并关闭 SELKIES_COMMAND_ENABLED=false（禁用 WS 远程命令）；
+      # 生产环境切勿设为 "*"！仅在跨域嵌入或特殊反代场景下按逗号分隔显式指定允许来源：
       # - SELKIES_ALLOWED_ORIGINS=https://wechat.example.com,http://localhost:3000
       - START_DOCKER=false                 # 关闭容器内 Docker-in-Docker
       - NO_GAMEPAD=true                    # 禁用不需要的虚拟手柄
       - AUTO_START_WECHAT=true             # 设为 false 可仅启动 XFCE 桌面
+      # --- 可选攻击面裁剪（按需取消注释）---
+      # - NO_WEBCAM=true                   # 禁用虚拟摄像头
+      # - SELKIES_PRINTING_ENABLED=false   # 禁用虚拟打印队列
+      # - SELKIES_UI_SIDEBAR_SHOW_APPS=false # 隐藏菜单里的“安装和管理应用程序”入口
+      # - SELKIES_ENABLE_SHARING=false     # 关闭多端并存（新设备打开时直接接管主画面）
       # --- 显示与控制台预设（均已内置合理默认值，按需取消注释覆盖）---
       # - DISPLAY_PRESET=pad               # 设为 pad 启用大桌面图标(76px)与大顶栏(38px)外观预设
       # - DESKTOP_ICON_SIZE=76             # 可选：单独覆盖桌面图标大小（16-192）
@@ -93,8 +99,6 @@ services:
       # - PANEL_ICON_SIZE=24               # 可选：单独覆盖顶栏图标大小（0-128）
       # - DISPLAY_PRESETS=PC自适应:auto:96,手机/Pad宽屏:1366x768:96:scale,小屏微信预览:1024x640:96:scale,大屏幕:1920x1080:96:scale
       # - DISPLAY_PRESETS=off              # 设为 off 可关闭控制台一键预设按钮并回退内置前端
-      # - SELKIES_UI_SIDEBAR_SHOW_APPS=false # 隐藏菜单里的“安装和管理应用程序”入口
-      # - SELKIES_ENABLE_SHARING=false     # 关闭多端并存（新设备打开时直接接管主画面）
       # - SELKIES_MICROPHONE_ENABLED=true  # 镜像已默认开启，如需彻底关闭请改为 false
       # - SELKIES_MICROPHONE_ON_START=demand # 镜像已默认按需唤起（录音时自动请求权限）
       # - FIX_PERMS=all                    # 仅在迁移后大目录内部存在大量权限错乱时临时开启一次
@@ -143,6 +147,11 @@ server {
     ssl_certificate_key /path/to/privkey.pem;
     ssl_protocols       TLSv1.2 TLSv1.3;
 
+    # 基础安全响应头
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+
     location / {
         proxy_pass http://127.0.0.1:3000; # 修改为容器实际 IP/主机名与端口
         proxy_http_version 1.1;
@@ -151,7 +160,8 @@ server {
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
 
-        proxy_set_header Host $host;
+        # 使用 $http_host 保留非 443 端口（如 :8443），避免触发严格同源校验拦截
+        proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -167,6 +177,16 @@ server {
 ```
 
 如需挂载在子路径（如 `https://example.com/wechat/`），请在容器环境变量中加入 `- SUBFOLDER=/wechat/`，并将 Nginx 改为 `location /wechat/ { proxy_pass http://127.0.0.1:3000/wechat/; ... }`。
+
+### 公网访问安全登录方案推荐
+
+仅靠容器内置 Basic Auth 暴露公网缺少 2FA 与防爆破保护。按安全性由高到低推荐：
+
+1. **零公网暴露（最安全）**：通过 **WireGuard / Tailscale / SSH 隧道**连入内网后再访问 `127.0.0.1:3000`，公网完全不开放登录入口。
+2. **公网浏览器直连推荐（Nginx `auth_request` + Authelia / Authentik）**：提供现代登录页、TOTP / Passkey 2FA、会话超时与防爆破；当容器仅绑定 `127.0.0.1:3000` 且已确认流量只能经过 Nginx 时，可不设 `PASSWORD` / `SELKIES_BASIC_AUTH_PASSWORD_FILE` 以免双重弹窗。
+3. **Cloudflare Access（Zero Trust）+ Tunnel**：无需暴露服务器公网端口和真实 IP，支持邮箱 OTP / SSO 登录，适合个人轻量化部署。
+4. **Nginx 双向 TLS（mTLS）**：校验客户端证书，适合固定 PC 办公设备（手机 iOS 安装/管理证书相对繁琐）。
+5. **仅用 Basic Auth 的最低加固底线**：必须启用 HTTPS + `SELKIES_BASIC_AUTH_PASSWORD_FILE` 独立强密码 + Nginx `limit_req` 限流 + Fail2Ban 自动封禁连续 `401` 的 IP + 容器开启 `DISABLE_SUDO=true`。
 
 ---
 

@@ -3,7 +3,7 @@ set -e
 
 IMAGE_NAME="${IMAGE_NAME:-dsq-docker-wechat}"
 IMAGE_TAG="${IMAGE_TAG:-v1.3}"
-PROXY_URL="${PROXY_URL:-http://192.168.1.254:7890}"
+PROXY_URL="${PROXY_URL:-http://127.0.0.1:7890}"
 USE_CN_MIRROR="${USE_CN_MIRROR:-true}"
 
 WECHAT_DOWNLOAD_URL="${WECHAT_URL:-https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb}"
