@@ -132,6 +132,10 @@ RUN echo "Downloading rime-ice from: ${RIME_ICE_URL}" && \
     echo "Rime-ice pre-compile finished (fcitx5-rime=${fcitx_rime_ver}, librime=${librime_ver}). Built files:" && \
     ls -la /defaults/rime-ice/build | head -n 30
 
+# 通知桥接附加被动检测信号（置于 COPY 前以复用上层构建缓存）
+ENV NOTIFY_AUDIO_TRIGGER="true" \
+    NOTIFY_TRAY_FLASH="true"
+
 # 复制 LinuxServer overlay 配置与启动脚本
 COPY root/ /
 RUN chmod +x \

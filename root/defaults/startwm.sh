@@ -13,6 +13,8 @@ export QT_IM_MODULES="fcitx;ibus"
 export XMODIFIERS="@im=fcitx"
 export SDL_IM_MODULE=fcitx
 export INPUT_METHOD=fcitx
+export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-XFCE}"
+export DESKTOP_SESSION="${DESKTOP_SESSION:-xfce}"
 
 # Default XFCE settings
 FRESH_XFCE=false

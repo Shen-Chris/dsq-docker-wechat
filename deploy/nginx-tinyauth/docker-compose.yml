@@ -83,9 +83,11 @@ services:
       - START_DOCKER=false
       - NO_GAMEPAD=true
       - AUTO_START_WECHAT=true
-      # --- D-Bus 微信通知转发（浏览器弹窗默认开启；Bark / Webhook 按需填写）---
+      # --- 微信通知转发（浏览器弹窗默认开启；Bark / Webhook 按需填写）---
       - NOTIFY_ENABLED=${NOTIFY_ENABLED:-true}
       - NOTIFY_BROWSER=${NOTIFY_BROWSER:-true}
+      - NOTIFY_AUDIO_TRIGGER=${NOTIFY_AUDIO_TRIGGER:-true}
+      - NOTIFY_TRAY_FLASH=${NOTIFY_TRAY_FLASH:-true}
       - NOTIFY_HIDE_CONTENT=${NOTIFY_HIDE_CONTENT:-false}
       - NOTIFY_BARK_URL=${NOTIFY_BARK_URL:-}
       - NOTIFY_BARK_GROUP=${NOTIFY_BARK_GROUP:-WeChat}

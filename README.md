@@ -260,7 +260,10 @@ sudo apt-get install -f -y
 ```
 
 ### 7. 微信通知转发到外部（浏览器弹窗 / Bark / Webhook）
-容器内置轻量被动 D-Bus 监听服务 `dsq-notify-bridge`（仅监听桌面 `org.freedesktop.Notifications.Notify` 事件，**不 Hook 微信客户端，无封号风险**），**默认开启浏览器系统弹窗与后台标签页标题闪烁**。
+容器内置轻量被动监听服务 `dsq-notify-bridge`（**零 Hook、不修改微信客户端、无封号风险**），同时兼容三种纯系统层信号，**默认开启浏览器系统弹窗与后台标签页标题闪烁**：
+- **D-Bus 桌面横幅**（`org.freedesktop.Notifications.Notify`）：若客户端支持原生横幅通知，直接透传标题与摘要；
+- **D-Bus 托盘闪烁**（`org.kde.StatusNotifierItem`）：监听微信托盘闪烁，即使微信静音也可触发；
+- **PulseAudio 提示音**（`NOTIFY_AUDIO_TRIGGER`）：精确匹配 `wechat` 进程播放提示音（不误报小程序与视频播放），在浏览器切后台、微信保持窗口打开/聚焦时同样可靠触发。
 
 - **浏览器弹窗**：首次在 **HTTPS**（或 `http://localhost`）下打开网页时，点击右下角「**开启微信弹窗**」或顶部 **`v` 工具栏 → 屏幕设置 → 消息通知** 授权即可；切走标签页时会同步闪烁 `【新消息(N)】` 标题。
 - **Bark（iOS 原生推送）/ Webhook**：按需在 `docker-compose.yml` 中配置以下环境变量（敏感值也支持 `*_FILE` Docker Secret 挂载）：
@@ -269,7 +272,9 @@ sudo apt-get install -f -y
 | --- | --- | --- |
 | `NOTIFY_ENABLED` | `true` | 总开关；设为 `false` 彻底关闭监听与浏览器轮询 |
 | `NOTIFY_BROWSER` | `true` | 是否向网页前端推送浏览器系统弹窗与标题闪烁事件 |
-| `NOTIFY_APPS` | `wechat,微信` | 按应用名/图标/desktop-entry 匹配过滤（逗号分隔，`*` 表示全部桌面通知） |
+| `NOTIFY_AUDIO_TRIGGER` | `true` | 监听微信 `wechat` 进程播放提示音（兼容浏览器切后台 / 微信保持聚焦场景及连续新消息；精确匹配 `wechat` 进程，不误报小程序与视频播放） |
+| `NOTIFY_TRAY_FLASH` | `true` | 监听微信 D-Bus `StatusNotifierItem` 托盘闪烁，即使微信静音也可触发 |
+| `NOTIFY_APPS` | `wechat,微信` | 按应用名/图标/desktop-entry 匹配过滤（逗号分隔，`*` 表示全部；音频与托盘信号按进程名精确匹配） |
 | `NOTIFY_HIDE_CONTENT` | `false` | 设为 `true` 时脱敏为 `"微信 / 你收到一条新消息"`，防止锁屏或第三方通道泄露聊天内容 |
 | `NOTIFY_COOLDOWN` | `2` | 相同标题+正文去重冷却秒数（`0`–`300`） |
 | `NOTIFY_BARK_URL` | 空 | Bark 地址（如 `https://api.day.app/<device_key>` 或自建地址，自动转为 API V2 `POST /push` JSON 发送；也支持填 `https://.../push` 并配合 `NOTIFY_BARK_KEY`） |
@@ -279,7 +284,7 @@ sudo apt-get install -f -y
 | `NOTIFY_WEBHOOK_FORMAT` | `json` | 支持 `json` / `wecom`（企微）/ `feishu`（飞书）/ `dingtalk`（钉钉）/ `ntfy` |
 | `NOTIFY_WEBHOOK_TOKEN` | 空 | 可选：发送 `Authorization: Bearer <token>` |
 
-> **说明**：实际通知是否包含消息摘要取决于微信客户端自身的通知隐私设置；若仅希望收到“有新消息”提醒，请开启 `NOTIFY_HIDE_CONTENT=true`。
+> **说明**：官方 Linux 微信 `4.1.13` 目前仅在 Wayland 下启用原生 `org.freedesktop.Notifications`「消息横幅」，因此在默认 X11 桌面下会通过**托盘闪烁 + 提示音**被动检测并转发 `"微信 / 你收到一条新消息"`（建议保持微信内「**新消息通知声音**」开启以获得完整覆盖；若平时经常收听大量语音消息且不想用声音触发，可设 `NOTIFY_AUDIO_TRIGGER=false`）。若原生桌面通知可用，实际内容摘要仍取决于微信客户端隐私设置及 `NOTIFY_HIDE_CONTENT`。
 
 ---
 
